@@ -1,0 +1,186 @@
+"""Pygame event loop and fixed-step integration for Forest Rail Escape."""
+
+import argparse
+import os
+from collections.abc import Iterable
+from math import nextafter, inf
+from pathlib import Path
+
+import pygame
+
+from .keyboard import Action, KeyboardInput
+from .model import GameEvent, GamePhase
+from .simulation import GameSimulation
+
+
+STEP = 1 / 60
+
+
+class GameApp:
+    """Advance the core using observed key edges and periodic input samples."""
+
+    def __init__(self, game: GameSimulation):
+        self.game = game
+        self.keyboard = KeyboardInput()
+        self.running = True
+        self.help_open = False
+        self.pause_reason = ""
+        self._clock_s = 0.0
+        self._last_sample_s = -inf
+        self._next_step_s: float | None = None
+
+    def _send_sample(self, timestamp: float):
+        # SDL may deliver several edges together. Keep their poll-time order
+        # without assigning a frame's worth of charge time to each edge.
+        timestamp = max(timestamp, nextafter(self._last_sample_s, inf))
+        frame = self.keyboard.sample(timestamp)
+        if frame is not None and self.game.apply_input(frame):
+            self._last_sample_s = timestamp
+
+    def _suspend(self, reason: str):
+        if self.game.pause():
+            self.pause_reason = reason
+        self.keyboard.suspend_weapons()
+        self._next_step_s = None
+
+    def _step_until_poll(self) -> list[GameEvent]:
+        events = []
+        while self._next_step_s is not None and self._next_step_s <= self._clock_s + 1e-12:
+            events.extend(self.game.step(STEP))
+            if self.game.snapshot().phase is not GamePhase.RUNNING:
+                self._next_step_s = None
+            else:
+                self._next_step_s += STEP
+        return events
+
+    def advance(self, elapsed: float, events: Iterable[pygame.event.Event]) -> tuple[GameEvent, ...]:
+        self._clock_s += elapsed
+        events = tuple(events)
+        emitted = []
+        focus_lost = any(event.type == pygame.WINDOWFOCUSLOST for event in events)
+        stalled = elapsed >= self.game.config.max_sample_gap
+        if focus_lost:
+            self._suspend("focus")
+        elif stalled:
+            self._suspend("stall")
+        elif self._next_step_s is not None and self._clock_s > self._last_sample_s:
+            # A poll can observe held keys even when no world step is due.
+            self._send_sample(self._clock_s)
+
+        for event in events:
+            if event.type == pygame.QUIT:
+                self.running = False
+                break
+            if event.type == pygame.WINDOWFOCUSLOST:
+                self.keyboard.lose_focus()
+            elif event.type == pygame.WINDOWFOCUSGAINED:
+                self.keyboard.focused = True
+
+            action = self.keyboard.handle(event, focus_lost=focus_lost)
+            if action is Action.SAMPLE:
+                self._send_sample(self._clock_s)
+            elif action is Action.SPACE and not (focus_lost or stalled):
+                self.help_open = False
+                phase = self.game.snapshot().phase
+                if phase is GamePhase.RUNNING:
+                    # A release earlier in this batch still belongs to the
+                    # running game. Resolve it before a deliberate pause.
+                    emitted.extend(self.game.step(0))
+                    self._suspend("manual")
+                elif self.keyboard.neutral:
+                    self._send_sample(self._clock_s)
+                    if self.game.start() or self.game.resume():
+                        self.pause_reason = ""
+                        self._next_step_s = self._clock_s + STEP
+            elif action is Action.RESTART:
+                self._next_step_s = None
+                self.keyboard.suspend_weapons()
+                self.keyboard.reset_settings()
+                self.game.restart()
+                self.help_open = False
+                self.pause_reason = ""
+                emitted.clear()
+            elif action is Action.HELP:
+                self.help_open = not self.help_open
+                if self.help_open and self._next_step_s is not None:
+                    emitted.extend(self.game.step(0))
+                    self._suspend("manual")
+            elif action is Action.QUIT:
+                self.running = False
+                break
+        # Consume the observed edges at the committed world position.
+        # Catch-up can otherwise end the run before a queued release casts.
+        if self.running and not (focus_lost or stalled):
+            emitted.extend(self._step_until_poll())
+        return tuple(emitted)
+
+
+def _demo_events(frame_number: int):
+    """A short scripted keyboard sequence for reproducible render checks."""
+    for event_type, key in _DEMO_KEYS.get(frame_number, ()):
+        yield pygame.event.Event(event_type, key=key)
+
+
+_DEMO_KEYS = {
+    0: [(pygame.KEYDOWN, pygame.K_1), (pygame.KEYUP, pygame.K_1),
+        (pygame.KEYDOWN, pygame.K_SPACE), (pygame.KEYUP, pygame.K_SPACE)],
+    146: [(pygame.KEYDOWN, pygame.K_f), (pygame.KEYDOWN, pygame.K_j)],
+    280: [(pygame.KEYUP, pygame.K_f)],
+    314: [(pygame.KEYUP, pygame.K_j)],
+}
+
+
+def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool) -> int:
+    from .view import GameView, WINDOW_SIZE
+
+    if headless:
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+    try:
+        pygame.display.init()
+        pygame.font.init()
+        screen = pygame.display.set_mode(WINDOW_SIZE)
+        pygame.display.set_caption("Forest Rail Escape")
+        # The Windows IME can consume gameplay keys in text-entry mode.
+        pygame.key.stop_text_input()
+        pygame.key.set_repeat()
+        clock = pygame.time.Clock()
+        app = GameApp(GameSimulation(seed=seed))
+        view = GameView(screen, app.game.track, seed=seed)
+        rendered = 0
+        while app.running and (frames is None or rendered < frames):
+            elapsed = STEP if headless else clock.tick(60) / 1000
+            events = pygame.event.get()
+            if demo:
+                events.extend(_demo_events(rendered))
+            effects = app.advance(elapsed, events)
+            if not app.running:
+                break
+            view.draw(app.game.snapshot(), app.keyboard, effects,
+                      help_open=app.help_open, pause_reason=app.pause_reason, demo=demo)
+            pygame.display.flip()
+            rendered += 1
+        if screenshot is not None:
+            screenshot.parent.mkdir(parents=True, exist_ok=True)
+            pygame.image.save(screen, str(screenshot))
+        return rendered
+    finally:
+        pygame.quit()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Play Forest Rail Escape with keyboard EEG/EMG controls.")
+    parser.add_argument("--seed", type=int, default=7, help="seed for the course's ghost spawns")
+    parser.add_argument("--headless", action="store_true", help="render with a dummy SDL window")
+    parser.add_argument("--frames", type=int, help="stop after this many rendered frames")
+    parser.add_argument("--screenshot", type=Path, help="save the final rendered frame")
+    parser.add_argument("--demo", action="store_true", help="run a scripted keyboard preview")
+    args = parser.parse_args(argv)
+    if args.frames is not None and args.frames < 1:
+        parser.error("--frames must be positive")
+    if args.headless and args.frames is None:
+        parser.error("--headless requires --frames")
+    rendered = run(seed=args.seed, headless=args.headless, frames=args.frames,
+                   screenshot=args.screenshot, demo=args.demo)
+    if args.frames is not None:
+        print(f"Rendered {rendered} frames.")
+    return 0

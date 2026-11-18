@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forest-rail-escape"
+version = "0.1.0"
+description = "Keyboard-playable EEG/EMG rail escape game core"
+requires-python = ">=3.12"
+dependencies = ["pygame-ce>=2.5.3,<3", "shapely>=2.0,<3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+rail-escape = "rail_escape.app:main"
+
+[tool.setuptools.packages.find]
+include = ["rail_escape*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -p no:cacheprovider"
