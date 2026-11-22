@@ -11,6 +11,7 @@ dependencies = ["pygame-ce>=2.5.3,<3", "shapely>=2.0,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+hardware = ["pyserial>=3.5,<4"]
 
 [project.scripts]
 rail-escape = "rail_escape.app:main"

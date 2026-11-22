@@ -51,11 +51,39 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | `rail_escape/geometry.py` | 鐵軌、範圍與接觸幾何 |
 | `rail_escape/weapons.py` | 各手蓄力、平均力量、冷卻與攻擊策略 |
 | `rail_escape/simulation.py` | 唯一修改遊戲世界的核心 |
-| `rail_escape/keyboard.py` | 將鍵盤轉成標準化輸入 |
+| `rail_escape/inputs/base.py` | 輸入來源介面（`ForceSource`、`BrainSource`）與 `InputStatus`；不匯入 Pygame |
+| `rail_escape/inputs/combined.py` | 組合指令鍵、腦波來源與力量來源，產生核心使用的 `InputFrame` |
+| `rail_escape/inputs/keyboard.py` | 鍵盤指令鍵，以及腦波／力量的鍵盤模擬來源 |
+| `rail_escape/inputs/factory.py` | 依 `--emg` 參數建立力量來源 |
 | `rail_escape/view.py` | 等角森林畫面、鏡頭、HUD 與視覺回饋 |
 | `rail_escape/app.py` | 視窗事件與固定步進遊戲迴圈 |
 
 遊戲核心不匯入 Pygame。後續 EEG／EMG 接收器可以在輸入邊界產生相同格式的標準化資料，沿用目前玩法規則。
+
+## 輸入來源
+
+指令鍵（Space、R、H、Esc）固定由鍵盤處理；腦波狀態與左右手力量來自可替換的來源：
+
+```text
+KeyboardCommands ─┐
+BrainSource ──────┼─> CombinedInput ─> InputFrame ─> GameSimulation（門檻、蓄力、冷卻）
+ForceSource ──────┘        └─> InputStatus ─> GameView（HUD、連線狀態）
+```
+
+- 來源只回報標準化數值：腦波狀態，以及左右手 0～1 的力量。用力／放開門檻、蓄力與冷卻只在核心的 `GameConfig` 設定，不要在來源中再做一次門檻判斷。
+- `sample(timestamp)` 回傳 `None` 表示目前沒有有效輸入。硬體來源停止收到資料時，`status()` 應回報 `connected=False`；遊戲會以「訊號中斷」暫停，訊號恢復且雙手放鬆後才能按 Space 繼續。
+- 啟動參數 `--emg` 選擇力量來源，預設為 `keyboard`：
+
+```powershell
+.\.venv\Scripts\python.exe run_game.py --emg keyboard   # F／J 鍵盤模擬（預設）
+.\.venv\Scripts\python.exe run_game.py --emg COM5       # 序列埠 EMG（接收器合併後可用）
+```
+
+EMG 接收器請放在 `rail_escape/inputs/emg_serial.py`，提供 `EMGSerialForce(port, *, rest_threshold)` 並實作 `ForceSource`（可繼承 `SignalSourceBase`）。`rest_threshold` 由遊戲傳入核心的 `force_off`，用來回報 `release_required`。硬體套件另行安裝：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-hardware.txt
+```
 
 平衡參數與武器設定集中在 `model.py` 的設定資料類別；它們是原型初值，仍需透過遊玩調整。
 

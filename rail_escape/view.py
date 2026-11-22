@@ -1,4 +1,4 @@
-"""Procedural forest, chase HUD and feedback for the keyboard prototype."""
+"""Procedural forest, chase HUD and feedback. Input arrives as ``InputStatus``."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ from random import Random
 import pygame
 
 from .geometry import AttackArea, AttackShape, Position, Track
-from .keyboard import KeyboardInput
+from .inputs import InputStatus
 from .model import BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, WeaponPhase, WeaponSnapshot
 
 
@@ -319,12 +319,23 @@ class GameView:
         if w:
             pygame.draw.rect(self.screen, accent, (rect.x, rect.y, w, rect.height), border_radius=4)
 
-    def _header(self, snapshot: GameSnapshot, demo: bool):
+    def _header(self, snapshot: GameSnapshot, inputs: InputStatus, demo: bool):
         self._panel(pygame.Rect(22, 16, 1236, 70))
         pygame.draw.rect(self.screen, TEAL, (22, 29, 3, 44), border_radius=1)
         self._text(self.label("森林礦車逃脫", "Forest Rail Escape"), 40, 24, 25, bold=True)
-        mode = self.label("鍵盤腳本演示", "SCRIPTED KEYBOARD DEMO") if demo else self.label("鍵盤模擬", "KEYBOARD CONTROLS")
-        self._text(mode, 41, 55, 14, MUTED)
+        mode_color = MUTED
+        if demo:
+            mode = self.label("鍵盤腳本演示", "SCRIPTED KEYBOARD DEMO")
+        elif inputs.force.source.keyboard and inputs.brain.keyboard:
+            mode = self.label("鍵盤模擬", "KEYBOARD CONTROLS")
+        else:
+            names = f"{inputs.force.source.name} · {inputs.brain.name}"
+            if inputs.connected:
+                mode = self.label(f"{names} · 已連線", f"{names} · CONNECTED")
+            else:
+                mode = self.label(f"{names} · 訊號中斷", f"{names} · SIGNAL LOST")
+                mode_color = PURPLE
+        self._text(mode, 41, 55, 14, mode_color)
         self._text(self.label("沿軌道前往出口", "ROUTE TO EXIT"), 333, 31, 15, MUTED)
         self._text(f"{snapshot.progress:.0%}", 700, 26, 21, TEAL, bold=True)
         self._bar(pygame.Rect(333, 58, 416, 9), snapshot.progress, TEAL)
@@ -344,7 +355,7 @@ class GameView:
         pygame.draw.rect(self.screen, (28, 63, 55), (1100, 33, 138, 34), border_radius=17)
         self._text(self.label(*phases[snapshot.phase]), 1169, 40, 16, TEAL, bold=True, center=True)
 
-    def _weapon_card(self, x: int, weapon: WeaponSnapshot, force: float, *, left: bool):
+    def _weapon_card(self, x: int, weapon: WeaponSnapshot, force: float, *, left: bool, keyboard: bool):
         accent, key, adjust = (BLUE, "F", "Q / E") if left else (AMBER, "J", "U / O")
         self._panel(pygame.Rect(x, 548, 389, 132))
         pygame.draw.rect(self.screen, accent, (x + 15, 562, 37, 32), border_radius=7)
@@ -358,11 +369,15 @@ class GameView:
         elif weapon.phase is WeaponPhase.CHARGING:
             state = self.label(f"蓄力 {weapon.charge:.0%}", f"CHARGING {weapon.charge:.0%}")
         elif not weapon.armed:
-            state = self.label("放開以備妥", "RELEASE TO ARM")
+            state = self.label("放開以備妥", "RELEASE TO ARM") if keyboard else self.label("放鬆以備妥", "RELAX TO ARM")
         else:
-            state = self.label("按住蓄力", "HOLD TO CHARGE")
+            state = self.label("按住蓄力", "HOLD TO CHARGE") if keyboard else self.label("用力蓄力", "FLEX TO CHARGE")
         self._text(state, x + 16, 602, 16, accent, bold=weapon.phase is WeaponPhase.READY)
-        force_text = self.label(f"力量 {force:.0%}", f"Force {force:.0%}")
+        if keyboard:
+            force_text = self.label(f"力量 {force:.0%}", f"Force {force:.0%}")
+        else:
+            force_text = self.label(f"即時 {force:.0%}", f"Live {force:.0%}")
+            adjust = "EMG"
         self._text(force_text, x + 270, 564, 17, accent, bold=True)
         self._text(adjust, x + 314, 605, 14, MUTED)
         self._bar(pygame.Rect(x + 16, 631, 357, 8), weapon.charge, accent)
@@ -373,11 +388,12 @@ class GameView:
             detail = self.label("圓形 · 對應 F 幽靈", "Circle · F ghosts") if left else self.label("扇形 · 對應 J 幽靈", "Cone · J ghosts")
         self._text(detail, x + 16, 648, 14, MUTED)
 
-    def _hud(self, snapshot: GameSnapshot, keyboard: KeyboardInput):
+    def _hud(self, snapshot: GameSnapshot, inputs: InputStatus):
         self.screen.fill((9, 24, 27), (0, WORLD.bottom, WINDOW_SIZE[0], WINDOW_SIZE[1] - WORLD.bottom))
         pygame.draw.line(self.screen, BORDER, WORLD.bottomleft, WORLD.bottomright, 2)
-        self._weapon_card(22, snapshot.left_weapon, keyboard.left_force, left=True)
-        self._weapon_card(423, snapshot.right_weapon, keyboard.right_force, left=False)
+        keyboard = inputs.force.source.keyboard
+        self._weapon_card(22, snapshot.left_weapon, inputs.left_force, left=True, keyboard=keyboard)
+        self._weapon_card(423, snapshot.right_weapon, inputs.right_force, left=False, keyboard=keyboard)
         self._panel(pygame.Rect(824, 548, 434, 132))
         self._text(self.label("腦波狀態", "Brain state"), 840, 561, 22, bold=True)
         self._text(self.label(f"目標 {snapshot.target_speed:.1f} u/s", f"Target {snapshot.target_speed:.1f} u/s"),
@@ -387,8 +403,11 @@ class GameView:
             active = brain is snapshot.brain
             pygame.draw.rect(self.screen, (38, 84, 68) if active else (23, 49, 48),
                              (x, 601, 126, 33), border_radius=8)
-            self._text(f"{key}  {label}", x + 63, 608, 16, TEAL if active else MUTED, bold=active, center=True)
+            text = f"{key}  {label}" if inputs.brain.keyboard else label
+            self._text(text, x + 63, 608, 16, TEAL if active else MUTED, bold=active, center=True)
         mode_guide = self.label("快／中／慢", "Fast / medium / slow")
+        if not inputs.brain.keyboard:
+            mode_guide = self.label(f"{inputs.brain.name}  ·  快／中／慢", f"{inputs.brain.name}  ·  Fast / medium / slow")
         if snapshot.slow_remaining:
             mode_guide = self.label(f"附身減速剩餘 {snapshot.slow_remaining:.1f} 秒",
                                     f"Possessed for {snapshot.slow_remaining:.1f} s")
@@ -397,7 +416,7 @@ class GameView:
                             "Space  Start / pause / resume    ·    R  Restart    ·    H  Help    ·    Esc  Quit")
         self._text(legend, 640, 690, 15, MUTED, center=True)
 
-    def _overlay(self, snapshot: GameSnapshot, keyboard: KeyboardInput, help_open: bool, pause_reason: str):
+    def _overlay(self, snapshot: GameSnapshot, inputs: InputStatus, help_open: bool, pause_reason: str):
         if snapshot.phase is GamePhase.RUNNING and not help_open:
             return
         self._soft_layer.fill((5, 17, 19, 153))
@@ -410,8 +429,7 @@ class GameView:
             title = self.label("鍵盤操作", "Keyboard controls")
             lines = [
                 self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed."),
-                self.label("F / J   按住蓄力，蓄滿後放開驅散對應幽靈", "F / J   Hold to charge, then release to banish matching ghosts."),
-                self.label("Q / E   調整左手力量       U / O   調整右手力量", "Q / E   Left force down/up       U / O   Right force down/up"),
+                *self._force_help(inputs),
                 self.label("武器有後座力，幽靈附身會使礦車暫時減速", "Casting recoils the cart. Ghost contact temporarily slows it."),
             ]
             prompt = self.label("H  關閉說明", "H  Close help")
@@ -433,6 +451,10 @@ class GameView:
                 lines.insert(0, self.label("遊戲視窗失去焦點。", "The game window lost focus."))
             if pause_reason == "stall":
                 lines.insert(0, self.label("畫面更新中斷，遊戲已暫停。", "The game paused after a frame stall."))
+            if pause_reason == "signal":
+                lines.insert(0, self.label("訊號中斷，遊戲已暫停。", "The game paused after the signal was lost."))
+            if not inputs.force.source.keyboard:
+                lines[-2] = self.label("先放鬆雙手，再按 Space 繼續。", "Relax both hands, then press Space to resume.")
             prompt = self.label("Space  繼續", "Space  Resume")
         else:
             title = self.label("逃出森林", "You escaped") if phase is GamePhase.WON else self.label("被追上了", "The chaser caught you")
@@ -448,13 +470,33 @@ class GameView:
         self._text(title, 640, 164, 39, bold=True, center=True)
         for i, line in enumerate(lines):
             self._text(line, 640, 230 + i * 31, 18, MUTED, center=True)
-        ready = keyboard.neutral or help_open or phase in (GamePhase.WON, GamePhase.LOST)
+        ready = inputs.neutral or help_open or phase in (GamePhase.WON, GamePhase.LOST)
         if not ready:
-            prompt = self.label("先放開 F 與 J", "Release F and J") if keyboard.release_required else self.label("切回遊戲視窗", "Return to the game window")
+            prompt = self._blocked_prompt(inputs)
         pygame.draw.rect(self.screen, TEAL if ready else (44, 70, 64), (493, 381, 294, 44), border_radius=10)
         self._text(prompt, 640, 391, 19, INK if ready else TEXT, bold=True, center=True)
 
-    def draw(self, snapshot: GameSnapshot, keyboard: KeyboardInput, events: tuple[GameEvent, ...],
+    def _force_help(self, inputs: InputStatus) -> list[str]:
+        if inputs.force.source.keyboard:
+            return [
+                self.label("F / J   按住蓄力，蓄滿後放開驅散對應幽靈", "F / J   Hold to charge, then release to banish matching ghosts."),
+                self.label("Q / E   調整左手力量       U / O   調整右手力量", "Q / E   Left force down/up       U / O   Right force down/up"),
+            ]
+        return [
+            self.label("左手／右手用力蓄力，蓄滿後放鬆驅散對應幽靈", "Flex a hand to charge, then relax to banish matching ghosts."),
+            self.label(f"力量來源：{inputs.force.source.name}", f"Strength source: {inputs.force.source.name}"),
+        ]
+
+    def _blocked_prompt(self, inputs: InputStatus) -> str:
+        if not inputs.connected:
+            return self.label("等待訊號恢復", "Waiting for signal")
+        if inputs.release_required:
+            if inputs.force.source.keyboard:
+                return self.label("先放開 F 與 J", "Release F and J")
+            return self.label("先放鬆雙手", "Relax both hands")
+        return self.label("切回遊戲視窗", "Return to the game window")
+
+    def draw(self, snapshot: GameSnapshot, inputs: InputStatus, events: tuple[GameEvent, ...],
              *, help_open: bool = False, pause_reason: str = "", demo: bool = False):
         self.camera = snapshot.cart_pos
         # Restart and start can both arrive before the next draw.
@@ -470,7 +512,7 @@ class GameView:
         self._world_effects(snapshot)
         self._draw_actors(snapshot)
         self._world_callouts(snapshot)
-        self._overlay(snapshot, keyboard, help_open, pause_reason)
-        self._header(snapshot, demo)
+        self._overlay(snapshot, inputs, help_open, pause_reason)
+        self._header(snapshot, inputs, demo)
         self.screen.set_clip(None)
-        self._hud(snapshot, keyboard)
+        self._hud(snapshot, inputs)

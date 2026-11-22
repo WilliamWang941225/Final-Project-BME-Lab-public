@@ -61,15 +61,15 @@ def test_keyboard_maps_modes_to_cart_target(app):
 
 
 def test_force_controls_are_independent_clamped_and_ignore_repeats(app):
-    assert app.keyboard.left_force == app.keyboard.right_force == 0.75
+    assert app.input.status().left_force == app.input.status().right_force == 0.75
     pump(app, press(pygame.K_q), press(pygame.K_q), press(pygame.K_q, repeat=True), release(pygame.K_q))
     pump(app, *tap(pygame.K_o))
-    assert app.keyboard.left_force == 0.65
-    assert app.keyboard.right_force == 0.85
+    assert app.input.status().left_force == 0.65
+    assert app.input.status().right_force == 0.85
     for _ in range(9):
         pump(app, *tap(pygame.K_q), *tap(pygame.K_o))
-    assert app.keyboard.left_force == 0.20
-    assert app.keyboard.right_force == 1.00
+    assert app.input.status().left_force == 0.20
+    assert app.input.status().right_force == 1.00
     pump(app, *tap(pygame.K_e), *tap(pygame.K_u))
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_f), press(pygame.K_j))
     hold(app, 84)
@@ -239,9 +239,9 @@ def test_banishment_feedback_draws_every_reported_ghost(app):
         )
         view = GameView(screen, app.game.track, seed=7)
         regions = (pygame.Rect(184, 222, 112, 67), pygame.Rect(604, 222, 112, 67))
-        view.draw(snapshot, app.keyboard, ())
+        view.draw(snapshot, app.input.status(), ())
         before = [pygame.image.tobytes(screen.subsurface(region), "RGB") for region in regions]
-        view.draw(snapshot, app.keyboard, events)
+        view.draw(snapshot, app.input.status(), events)
         after = [pygame.image.tobytes(screen.subsurface(region), "RGB") for region in regions]
         assert all(empty != shown for empty, shown in zip(before, after))
     finally:
@@ -290,17 +290,17 @@ def test_restart_and_start_in_one_poll_clear_previous_run_effects(app):
         hold(app, 120)
         attacks = pump(app, release(pygame.K_f))
         assert [event.kind for event in attacks] == [EventKind.ATTACK]
-        view.draw(app.game.snapshot(), app.keyboard, attacks)
+        view.draw(app.game.snapshot(), app.input.status(), attacks)
 
         events = pump(app, *tap(pygame.K_r), *tap(pygame.K_SPACE))
         restarted = app.game.snapshot()
         assert restarted.phase is GamePhase.RUNNING
         assert restarted.elapsed == 0
-        view.draw(restarted, app.keyboard, events)
+        view.draw(restarted, app.input.status(), events)
 
         clean_screen = pygame.Surface(WINDOW_SIZE)
         clean_view = GameView(clean_screen, app.game.track, seed=7)
-        clean_view.draw(restarted, app.keyboard, ())
+        clean_view.draw(restarted, app.input.status(), ())
         assert pygame.image.tobytes(screen, "RGB") == pygame.image.tobytes(clean_screen, "RGB")
     finally:
         pygame.font.quit()

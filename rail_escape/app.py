@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pygame
 
-from .keyboard import Action, KeyboardInput
-from .model import GameEvent, GamePhase
+from .inputs import Action, BrainSource, CombinedInput, ForceSource, InputSourceError, create_force_source
+from .inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
+from .model import GameConfig, GameEvent, GamePhase
 from .simulation import GameSimulation
 
 
@@ -17,11 +18,16 @@ STEP = 1 / 60
 
 
 class GameApp:
-    """Advance the core using observed key edges and periodic input samples."""
+    """Advance the core using observed input edges and periodic input samples.
 
-    def __init__(self, game: GameSimulation):
+    Brain state and hand strengths come from pluggable sources (keyboard mocks
+    by default; EEG / EMG receivers later). Commands always use the keyboard.
+    """
+
+    def __init__(self, game: GameSimulation, *, force: ForceSource | None = None,
+                 brain: BrainSource | None = None):
         self.game = game
-        self.keyboard = KeyboardInput()
+        self.input = CombinedInput(KeyboardCommands(), brain or KeyboardBrain(), force or KeyboardForce())
         self.running = True
         self.help_open = False
         self.pause_reason = ""
@@ -33,14 +39,14 @@ class GameApp:
         # SDL may deliver several edges together. Keep their poll-time order
         # without assigning a frame's worth of charge time to each edge.
         timestamp = max(timestamp, nextafter(self._last_sample_s, inf))
-        frame = self.keyboard.sample(timestamp)
+        frame = self.input.sample(timestamp)
         if frame is not None and self.game.apply_input(frame):
             self._last_sample_s = timestamp
 
     def _suspend(self, reason: str):
         if self.game.pause():
             self.pause_reason = reason
-        self.keyboard.suspend_weapons()
+        self.input.suspend()
         self._next_step_s = None
 
     def _step_until_poll(self) -> list[GameEvent]:
@@ -59,10 +65,15 @@ class GameApp:
         emitted = []
         focus_lost = any(event.type == pygame.WINDOWFOCUSLOST for event in events)
         stalled = elapsed >= self.game.config.max_sample_gap
+        signal_lost = not self.input.connected
         if focus_lost:
             self._suspend("focus")
         elif stalled:
             self._suspend("stall")
+        elif signal_lost and self._next_step_s is not None:
+            # A hardware source stopped delivering data. Never keep running
+            # on its last value; resume needs reconnection and rest.
+            self._suspend("signal")
         elif self._next_step_s is not None and self._clock_s > self._last_sample_s:
             # A poll can observe held keys even when no world step is due.
             self._send_sample(self._clock_s)
@@ -72,11 +83,11 @@ class GameApp:
                 self.running = False
                 break
             if event.type == pygame.WINDOWFOCUSLOST:
-                self.keyboard.lose_focus()
+                self.input.lose_focus()
             elif event.type == pygame.WINDOWFOCUSGAINED:
-                self.keyboard.focused = True
+                self.input.gain_focus()
 
-            action = self.keyboard.handle(event, focus_lost=focus_lost)
+            action = self.input.handle(event, focus_lost=focus_lost)
             if action is Action.SAMPLE:
                 self._send_sample(self._clock_s)
             elif action is Action.SPACE and not (focus_lost or stalled):
@@ -87,15 +98,15 @@ class GameApp:
                     # running game. Resolve it before a deliberate pause.
                     emitted.extend(self.game.step(0))
                     self._suspend("manual")
-                elif self.keyboard.neutral:
+                elif self.input.neutral:
                     self._send_sample(self._clock_s)
                     if self.game.start() or self.game.resume():
                         self.pause_reason = ""
                         self._next_step_s = self._clock_s + STEP
             elif action is Action.RESTART:
                 self._next_step_s = None
-                self.keyboard.suspend_weapons()
-                self.keyboard.reset_settings()
+                self.input.suspend()
+                self.input.reset()
                 self.game.restart()
                 self.help_open = False
                 self.pause_reason = ""
@@ -130,9 +141,11 @@ _DEMO_KEYS = {
 }
 
 
-def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool) -> int:
+def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool,
+        force: ForceSource | None = None) -> int:
     from .view import GameView, WINDOW_SIZE
 
+    app = None
     if headless:
         os.environ["SDL_VIDEODRIVER"] = "dummy"
     try:
@@ -144,7 +157,7 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
         pygame.key.stop_text_input()
         pygame.key.set_repeat()
         clock = pygame.time.Clock()
-        app = GameApp(GameSimulation(seed=seed))
+        app = GameApp(GameSimulation(seed=seed), force=force)
         view = GameView(screen, app.game.track, seed=seed)
         rendered = 0
         while app.running and (frames is None or rendered < frames):
@@ -155,7 +168,7 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
             effects = app.advance(elapsed, events)
             if not app.running:
                 break
-            view.draw(app.game.snapshot(), app.keyboard, effects,
+            view.draw(app.game.snapshot(), app.input.status(), effects,
                       help_open=app.help_open, pause_reason=app.pause_reason, demo=demo)
             pygame.display.flip()
             rendered += 1
@@ -164,6 +177,10 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
             pygame.image.save(screen, str(screenshot))
         return rendered
     finally:
+        if app is not None:
+            app.input.close()
+        elif force is not None:
+            force.close()
         pygame.quit()
 
 
@@ -174,13 +191,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frames", type=int, help="stop after this many rendered frames")
     parser.add_argument("--screenshot", type=Path, help="save the final rendered frame")
     parser.add_argument("--demo", action="store_true", help="run a scripted keyboard preview")
+    parser.add_argument("--emg", default="keyboard", metavar="SOURCE",
+                        help="hand strength source: keyboard (default) or a serial port such as COM5")
     args = parser.parse_args(argv)
     if args.frames is not None and args.frames < 1:
         parser.error("--frames must be positive")
     if args.headless and args.frames is None:
         parser.error("--headless requires --frames")
+    if args.demo and args.emg.lower() != "keyboard":
+        parser.error("--demo uses scripted keyboard input; omit --emg")
+    try:
+        # Create hardware sources before the window: calibration may use the terminal.
+        force = create_force_source(args.emg, rest_threshold=GameConfig().force_off)
+    except InputSourceError as exc:
+        parser.error(str(exc))
     rendered = run(seed=args.seed, headless=args.headless, frames=args.frames,
-                   screenshot=args.screenshot, demo=args.demo)
+                   screenshot=args.screenshot, demo=args.demo, force=force)
     if args.frames is not None:
         print(f"Rendered {rendered} frames.")
     return 0
