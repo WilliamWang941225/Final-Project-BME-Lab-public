@@ -1,0 +1,7 @@
+numpy
+scipy
+scikit-learn
+joblib
+pyserial
+pygame
+pytest

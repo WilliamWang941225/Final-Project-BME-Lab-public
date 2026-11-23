@@ -1,0 +1,256 @@
+# EEG 專注 / 放鬆 即時判斷（signal_input）
+
+用 BrainLink（單通道 Fp1，512 Hz）即時判斷使用者目前是「專注 (Focus)」還是「放鬆 (Relax)」，
+再把結果用 UDP 傳給遊戲。模型用 21 人的實驗資料訓練，逐窗判斷，不使用 B-1 後處理（B-1 需要整批資料與已知類別比例，無法即時使用）。
+
+## 1. 檔案一覽
+
+| 檔案 | 用途 |
+|---|---|
+| `realtime_focus.py` | 即時判斷主程式：讀 EEG 串流 → 算特徵 → 輸出 P(Focus) 與狀態，可選 UDP 送出 |
+| `brain_receiver.py` | 遊戲端的 UDP 接收類別（不依賴 pygame） |
+| `pygame_eeg_demo.py` | 最小的 pygame 範例：球與能量條跟著專注程度移動 |
+| `bci_core.py` | 共用的前處理與特徵擷取（訓練與即時都用這個，確保特徵一致） |
+| `train_focus_relax.py` | 用多位受試者的資料訓練模型並評估 |
+| `focus_relax_model.joblib` | 5 秒窗模型（較準） |
+| `focus_relax_model_3s.joblib` | 3 秒窗模型（反應較快） |
+| `results_focus_relax_5s.txt`、`results_focus_relax_3s.txt` | 兩個模型的評估結果 |
+| `requirements_eeg.txt` | 需要的 Python 套件 |
+| `../../tests/signal_input/test_eeg_baseline.py` | 基準測試（固定合成訊號 → 固定輸出） |
+
+## 2. 安裝
+
+```
+pip install -r requirements_eeg.txt
+```
+
+連接真實 BrainLink 還需要官方 SDK：從 GitHub 的 `Macrotellect/BrainLinkParser-Python` 下載
+`BrainLinkParser.pyd`（Windows）或 `BrainLinkParser.so`（macOS），**放在和 `realtime_focus.py` 同一個資料夾**。
+官方 README 寫的 Python 版本是 3.11，版本不符會 import 失敗。SDK 檔不要提交到 Git（已在 `.gitignore`）。
+
+模型檔是用 scikit-learn 存的，換了版本可能載入失敗；遇到時用第 6 節重新訓練即可。
+
+## 3. 找到你電腦的序列埠（每台電腦不同）
+
+先把 BrainLink 與電腦藍牙配對，再找出它的序列埠，之後的 `--port` 就填這個。
+
+- **Windows：** 配對後會出現**兩個**藍牙 COM 埠，要選「輸出 (outgoing)」那個。判斷方式：
+  藍牙設定 → 更多藍牙選項 → COM 連接埠分頁，看哪一個方向是「傳出」。也可以在裝置管理員的「連接埠 (COM 和 LPT)」看有哪些 COM 埠。
+  配對時若出現兩個 BrainLink 名稱，選名稱前面有耳機圖示的那個。
+- **macOS：** 終端機執行 `ls /dev/cu.*`，通常是 `/dev/cu.BrainLink_Pro` 這類路徑。
+- **Linux：** 通常是 `/dev/rfcomm0`。
+- 重新配對或換 USB 孔後，埠號可能改變，連不上時重新確認一次。
+
+下面所有範例用 `<COM埠>` 代表你查到的那個。
+
+## 4. 即時判斷：`realtime_focus.py`
+
+### 運作方式
+
+保留最近 N 秒（5 秒或 3 秒，由模型決定）的原始訊號，每隔 `--hop` 秒算一次 6 維特徵
+（5 個 log10 頻帶功率 + log10(Alpha/Gamma)），丟進模型得到 P(Focus)（0 到 1），再平滑並以遲滯判斷狀態。
+第一筆輸出要等累積滿一個窗（3 或 5 秒）。
+
+### 常用指令
+
+```
+# 接 BrainLink，先個人校正（每個狀態 40 秒），低延遲模式，輸出同時送給遊戲
+python realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40 --fast --udp 127.0.0.1:9000
+
+# 不校正，直接用群體模型
+python realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
+
+# 沒有頭戴裝置時，用錄好的檔案當串流測試 (--speed 0 = 不等待)
+python realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file 某個錄音.txt --speed 0
+
+# 重播 + 用檔案做個人校正
+python realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file test.txt --calib-relax relax.txt --calib-focus focus.txt
+
+# 從標準輸入讀 (每行一個原始取樣值)，可接任何自己的擷取程式
+python realtime_focus.py --model focus_relax_model_3s.joblib --source stdin < raw_values.txt
+```
+
+請先 `cd` 到這個資料夾再執行（模型檔與 `bci_core` 用相對路徑找）。
+
+### 參數
+
+| 參數 | 說明 | 預設 |
+|---|---|---|
+| `--model` | 模型檔 | `focus_relax_model.joblib`（5 秒窗） |
+| `--source` | `brainlink` / `replay` / `stdin` | `replay` |
+| `--port` | BrainLink 序列埠（見第 3 節） | 無，`brainlink` 時必填 |
+| `--baud` | 序列埠鮑率 | 115200 |
+| `--file` | `replay` 用的單欄 txt（512 Hz） | |
+| `--speed` | `replay` 播放速度，0 = 最快 | 1 |
+| `--calibrate N` | 即時個人校正：放鬆、專注各錄 N 秒（建議 40） | 0（不校正） |
+| `--calib-relax` / `--calib-focus` | `replay` 模式的校正檔 | |
+| `--hop` | 輸出間隔（秒） | 1.0 |
+| `--ema` | P(Focus) 指數平滑係數，1 = 不平滑 | 0.5 |
+| `--hi` / `--lo` | 遲滯門檻：≥hi 轉 Focus、≤lo 轉 Relax | 0.6 / 0.4 |
+| `--fast` | 低延遲模式，等同 `--hop 0.5 --ema 1 --hi 0.5 --lo 0.5`（狀態較易閃爍） | 關 |
+| `--udp host:port` | 把每筆結果以 JSON 送出 | 不送 |
+
+### 個人校正
+
+加 `--calibrate 40` 後，程式會提示：先請使用者**放鬆**（閉眼或看空白畫面）按 Enter，錄 40 秒；再請**專注**（例如心算、Stroop）按 Enter，錄 40 秒。
+每段的前 3 秒會丟掉（狀態轉換期）。之後用這些資料訓練一個個人模型，與群體模型各占 50% 混合。
+個人模型**不會存檔**，每次使用前都要重新校正。校正結束後程式才開始輸出。
+
+### 輸出
+
+終端機每筆一行：`[ 12.5s] Focus P(Focus)=0.68 |██████████████░░░░░░|`。
+加 `--udp` 時，每筆送一個 JSON：
+
+```json
+{"t": 12.5, "valid": true, "p_raw": 0.71, "p_focus": 0.68, "state": "Focus"}
+```
+
+| 欄位 | 意思 |
+|---|---|
+| `t` | 從串流開始的秒數 |
+| `valid` | 訊號是否有效（False = 中斷 / 平坦 / NaN，此時沿用上一筆） |
+| `p_raw` | 這一窗的原始 P(Focus) |
+| `p_focus` | 平滑後的 P(Focus)（0 到 1，可直接當連續控制量） |
+| `state` | `"Focus"` 或 `"Relax"` |
+
+收到資料 5 秒後會印出實際取樣率；若和 512 Hz 差超過 10% 會警告，這時判斷結果不可信。
+
+### 選 5 秒窗還是 3 秒窗
+
+| | 5 秒窗 | 3 秒窗 |
+|---|---|---|
+| 檔案 | `focus_relax_model.joblib` | `focus_relax_model_3s.joblib` |
+| 21 人 LOSO 準確率 | 71.3% | 70.5% |
+| 個人校正後（40 / 60 秒） | 約 79.3% / 80.0% | 約 77.6% / 79.1% |
+| 第一筆輸出 | 5 秒後 | 3 秒後 |
+| Relax→Focus 反應\* | 約 1.6 秒 | 約 1.1 秒 |
+| Focus→Relax 反應\* | 約 3.3 秒 | 約 2.3 秒 |
+
+\* 用 Focus 振幅變化明顯的 4 位受試者的錄音、`--fast` 模式重播量到的，實機通常更慢。
+
+## 5. 接遊戲
+
+兩個程式分開跑、在同一台電腦上，用 UDP 傳遞：
+
+1. 終端機 A：執行第 4 節的指令（含 `--udp 127.0.0.1:9000`），完成校正，看到「即時判斷開始」。
+2. 終端機 B：執行遊戲（範例：`python pygame_eeg_demo.py`）。
+
+### `brain_receiver.py`
+
+```python
+from brain_receiver import BrainReceiver
+brain = BrainReceiver(port=9000)            # host 預設 127.0.0.1，timeout 預設 2 秒
+
+while running:
+    dt = clock.tick(60) / 1000
+    brain.update(dt)                        # 每個 frame 呼叫一次
+    if brain.connected:
+        level = brain.display               # 0~1，已針對 60 FPS 平滑，畫面控制用這個
+        if brain.state == "Focus": ...
+    else:
+        ...                                 # 還沒收到資料，或腦波程式斷線
+```
+
+| 屬性 | 意思 |
+|---|---|
+| `display` | 平滑後的專注程度（0 到 1），`update(dt, tau=0.4)` 的 `tau` 可調平滑速度 |
+| `p_focus` | 最新一筆 P(Focus)，沒收到前是 `None` |
+| `state` | `"Focus"` / `"Relax"` / `None` |
+| `valid` | 最新一筆訊號是否有效 |
+| `connected` | 最近 `timeout` 秒內有收到資料 |
+| `is_focus` | `connected` 且 `state == "Focus"` |
+| `age`、`n_received` | 距上次收到的秒數、累計封包數 |
+
+### `pygame_eeg_demo.py`
+
+執行 `python pygame_eeg_demo.py`，球的高度與能量條跟著 `display`。沒收到腦波資料時，按住空白鍵可模擬專注，方便沒戴頭戴裝置時開發。
+
+### 設計建議
+
+- `--fast` 沒有遲滯，P(Focus) 在 0.5 附近時 `state` 會來回跳；要做開關請在遊戲裡自己加遲滯（例如 >0.6 才算專注、<0.4 才算放鬆），或直接用 `display` 做連續控制。
+- 一定處理 `brain.connected == False`（藍牙隨時會斷），並保留鍵盤操作的備案。
+
+## 6. 訓練：`train_focus_relax.py`
+
+### 資料格式
+
+```
+<dataset>/<受試者>/<受試者>_1_<輪次>.txt     # Relax，單欄 EEG 數值，512 Hz，約 20 秒
+<dataset>/<受試者>/<受試者>_2_<輪次>.txt     # Focus
+```
+
+受試者資料夾名稱不限（學號或匿名代號都可以）。`_3_`（Stroop）等其他類別會被忽略。**資料集不要提交到 Git。**
+
+### 指令
+
+```
+# 完整訓練 (巢狀調參 + 巢狀 LOSO；單核心 CPU 約 5 分鐘)
+python train_focus_relax.py --dataset <資料夾>
+
+# 快速版 (不調參，約 30 秒)
+python train_focus_relax.py --dataset <資料夾> --quick
+
+# 3 秒窗版本 (窗數多一倍，建議只比較 LR,LDA 以節省時間)
+python train_focus_relax.py --dataset <資料夾> --window-seconds 3 --overlap 0.6667 --nperseg 512 --models LR,LDA --out focus_relax_model_3s.joblib --summary results_focus_relax_3s.txt
+```
+
+| 參數 | 說明 | 預設 |
+|---|---|---|
+| `--dataset` | 資料夾 | `bci_dataset_115-1` |
+| `--out` | 輸出模型檔 | `focus_relax_model.joblib` |
+| `--summary` | 輸出結果摘要 | `results_focus_relax.txt` |
+| `--models` | 要比較的模型，逗號分隔（`SVM,LR,LDA,RF,MLP`） | 全部 |
+| `--window-seconds` | 窗長（秒） | 5 |
+| `--overlap` | 窗重疊比例（5 秒用 0.6、3 秒用 0.6667） | 0.6 |
+| `--nperseg` | Welch 子窗取樣點數（5 秒窗 1024、3 秒窗 512） | 1024 |
+| `--feature-mode` | `logmean`（兩個切換方向較對稱）或 `meanpsd`（舊版） | `logmean` |
+| `--quick` | 不調參，只用預設超參數 | 關 |
+
+### 評估方式
+
+- 每個模型做**巢狀** Leave-One-Subject-Out：外層留下一位受試者當測試者，內層只用其餘受試者做 GroupKFold 挑超參數，測試者完全不參與，所以回報的準確率不會因調參而偏樂觀。
+- 以外層準確率最好的模型為最終模型，用全部受試者重新挑參數、訓練並存檔。
+- 同時評估「個人校正」：假設使用者先錄前 k 輪（每輪約 20 秒）Relax 與 Focus，其後的輪次當測試。
+- 逐窗判斷，不含 B-1。
+
+## 7. 特徵與前處理：`bci_core.py`
+
+每個窗：去掉平均（DC）→ 4 階 Butterworth 帶通 1–40 Hz（前向加反向，零相位）→ Welch PSD
+（Hann 窗、子窗重疊 50%）→ 頻帶功率（Delta 1–4、Theta 4–8、Alpha 8–13、Low Beta 13–20、High Beta 20–30、Gamma 30–40 Hz）。
+6 維特徵：log10 的 Delta、Theta、Low Beta、High Beta、Gamma 功率，加上 Alpha 與 Gamma 的 log10 比值。含 NaN / Inf 或完全平坦的窗視為無效。
+
+`logmean` 模式是每個 Welch 子窗各自取 log 再平均；舊的 `meanpsd` 是先平均功率再取 log，Focus→Relax 的反應會慢很多（約 4.5 秒對 1 秒）。
+
+**只要改了 `bci_core.py` 的任何參數，就必須重新訓練模型。**
+`realtime_focus.py` 會從模型檔讀取窗長、子窗長與特徵模式，所以兩邊不會不一致，除非你手動改了 `bci_core.py`。
+
+## 8. 測試
+
+在 repo 根目錄：
+
+```
+python tests/signal_input/test_eeg_baseline.py        # 或：python -m pytest tests/signal_input -q
+```
+
+用一段固定的合成訊號，檢查特徵值、引擎輸出筆數與 P(Focus)，以及平坦訊號會被標為無效。若刻意改了特徵或模型，請連同測試裡的數字一起更新並說明原因。
+
+## 9. 限制（請在報告 / 展示中如實說明）
+
+- 只有單通道 Fp1，21 位受試者；跨受試者逐窗準確率約 70%，21 人中只有 8 到 9 人超過 75%，個體差異很大，部分受試者接近或低於隨機猜測。
+- 準確率高的受試者，專注時訊號振幅明顯變大（振幅比與準確率的 Spearman 相關係數 0.79）。這可能反映眼動或額頭肌肉活動，而不只是腦波；這一點沒有驗證。
+- 個人校正的混合權重與參數是看過這 21 人的結果後決定的，校正後的準確率略偏樂觀。
+- 反應延遲來自窗長，`--fast` 只能去掉平滑與遲滯造成的延遲。
+- 沒有使用 B-1：它需要整批資料與已知類別比例，無法即時。
+
+## 10. 疑難排解
+
+| 狀況 | 處理 |
+|---|---|
+| `No module named 'joblib'`（或 sklearn、serial） | `pip install -r requirements_eeg.txt`；用 uv 的話在專案環境執行 `uv pip install ...` 與 `uv run` |
+| `No module named 'BrainLinkParser'` | SDK 檔不在同一個資料夾，或 Python 版本不是 3.11 |
+| 找不到 / 連不上序列埠 | 照第 3 節重新確認埠號；Windows 要選「輸出」的那個 COM 埠；重新配對後埠號可能改變 |
+| 警告實際取樣率偏離 512 Hz | 判斷不可信；檢查藍牙連線與是否選對 COM 埠 |
+| 判斷一直偏向同一類 | 先做個人校正（`--calibrate 40`）；確認 raw 數值範圍與訓練資料（txt）相近 |
+| 載入模型出現版本錯誤 | 用第 6 節指令在本機重新訓練 |
+| 遊戲收不到資料 | 先開腦波程式並完成校正；確認 `--udp` 的埠與 `BrainReceiver(port=...)` 相同；防火牆是否擋住本機 UDP |
+| 模型 / 特徵不一致 | 改過 `bci_core.py` 後沒有重新訓練；重新訓練 |
