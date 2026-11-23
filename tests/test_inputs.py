@@ -1,6 +1,7 @@
 """Input-source seam: hardware-style sources drive the same core as the keyboard."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -165,8 +166,10 @@ def test_cli_rejects_unavailable_emg_source_before_opening_a_window():
     if importlib.util.find_spec("rail_escape.inputs.emg_serial") is not None:
         pytest.skip("EMG receiver is merged")
     project = Path(__file__).resolve().parents[1]
+    # The child prints Chinese; without UTF-8 mode a Windows pipe uses the locale code page (e.g. cp950).
     result = subprocess.run([sys.executable, "-B", str(project / "run_game.py"), "--emg", "COM5"],
-                            capture_output=True, timeout=20, text=True, encoding="utf-8")
+                            capture_output=True, timeout=20, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONUTF8": "1"})
     assert result.returncode == 2
     assert "emg_serial" in result.stderr
 
