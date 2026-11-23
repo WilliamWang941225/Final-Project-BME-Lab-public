@@ -14,7 +14,7 @@
 | `train_focus_relax.py` | 用多位受試者的資料訓練模型並評估 |
 | `focus_relax_model.joblib` | 5 秒窗模型（較準） |
 | `focus_relax_model_3s.joblib` | 3 秒窗模型（反應較快） |
-| `results_focus_relax_5s.txt`、`results_focus_relax_3s.txt` | 兩個模型的評估結果 |
+| `results_focus_relax.txt`、`results_focus_relax_3s.txt` | 5 秒窗、3 秒窗模型的評估結果（3 秒窗結果最後一行的 `model_3s.joblib` 是訓練時的檔名，之後改名為 `focus_relax_model_3s.joblib`） |
 | `../../requirements-eeg.txt` | 需要的 Python 套件（版本已固定） |
 | `../../tests/signal_input/test_eeg_baseline.py` | 基準測試（固定合成訊號 → 固定輸出） |
 
@@ -30,7 +30,21 @@ pip install -r requirements-eeg.txt
 
 連接真實 BrainLink 還需要官方 SDK：從 GitHub 的 `Macrotellect/BrainLinkParser-Python` 下載
 `BrainLinkParser.pyd`（Windows）或 `BrainLinkParser.so`（macOS），**放在和 `realtime_focus.py` 同一個資料夾**。
-官方 README 寫的 Python 版本是 3.11，版本不符會 import 失敗。SDK 檔不要提交到 Git（已在 `.gitignore`）。
+SDK 檔不要提交到 Git（`*.pyd`、`*.so` 已在 `.gitignore`）。
+
+### 接頭戴裝置時要另開一個 Python 3.11 環境
+
+官方的 `BrainLinkParser.pyd` 連結的是 `python311.dll`，**只能在 Python 3.11 載入**；遊戲的 `.venv` 是 Python 3.12，所以
+`realtime_focus.py --source brainlink` 要在另一個 3.11 環境執行，再用 UDP 把結果傳給遊戲（兩個程式本來就分開跑）：
+
+```
+py -3.11 -m venv .venv-eeg
+.venv-eeg\Scripts\python.exe -m pip install -r requirements-eeg.txt
+.venv-eeg\Scripts\python.exe rail_escape/signal_input/realtime_focus.py --source brainlink --port <COM埠> ...
+```
+
+`requirements-eeg.txt` 會依 Python 版本挑套件：3.11 用 numpy 2.4.6、scipy 1.17.1（numpy 2.5、scipy 1.18 沒有 3.11 版），
+scikit-learn 一律 1.9.1。這個 3.11 環境不需要 pygame-ce 或 shapely。`--source replay` / `stdin` 不需要 SDK，在遊戲的 `.venv` 也能跑。
 
 模型檔是用 scikit-learn 1.9.1 存的（`requirements-eeg.txt` 已固定這個版本），換了版本可能載入失敗；遇到時用第 6 節重新訓練即可。
 
@@ -58,10 +72,10 @@ pip install -r requirements-eeg.txt
 ### 常用指令
 
 ```
-# 接 BrainLink，先個人校正（每個狀態 40 秒），低延遲模式，輸出同時送給遊戲
-python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40 --fast --udp 127.0.0.1:9000
+# 接 BrainLink，先個人校正（每個狀態 40 秒），輸出同時送給遊戲（保留遲滯，狀態不會在 0.5 附近來回跳）
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40 --udp 127.0.0.1:9000
 
-# 不校正，直接用群體模型
+# 不校正，直接用群體模型；低延遲模式（無遲滯，狀態較易閃爍，適合直接用 p_focus 做連續控制）
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
 
 # 沒有頭戴裝置時，用錄好的檔案當串流測試 (--speed 0 = 不等待)
@@ -171,7 +185,9 @@ while running:
 
 ### 設計建議
 
-- `--fast` 沒有遲滯，P(Focus) 在 0.5 附近時 `state` 會來回跳；要做開關請在遊戲裡自己加遲滯（例如 >0.6 才算專注、<0.4 才算放鬆），或直接用 `display` 做連續控制。
+- 遊戲用 `state` 當開關時，`realtime_focus.py` **不要加 `--fast`**：預設的遲滯（≥0.6 轉 Focus、≤0.4 轉 Relax）可避免狀態來回跳。`--fast` 沒有遲滯，比較適合直接用 `display` / `p_focus` 做連續控制。
+- `valid` 為 False（電極接觸不良、訊號平坦）時 `state` 是沿用上一筆，遊戲應當作「沒有輸入」處理，而不是繼續用舊狀態。
+- 準確率有限（見第 9 節），遊戲設計要能容忍判斷錯誤。
 - 一定處理 `brain.connected == False`（藍牙隨時會斷），並保留鍵盤操作的備案。
 
 ## 6. 訓練：`train_focus_relax.py`
@@ -251,7 +267,7 @@ python -m pytest tests/signal_input -q
 | 狀況 | 處理 |
 |---|---|
 | `No module named 'joblib'`（或 sklearn、serial） | 在 repo 根目錄執行 `pip install -r requirements-eeg.txt`；用 uv 的話在專案環境執行 `uv pip install -r requirements-eeg.txt` 與 `uv run` |
-| `No module named 'BrainLinkParser'` | SDK 檔不在同一個資料夾，或 Python 版本不是 3.11 |
+| `No module named 'BrainLinkParser'` / `DLL load failed` | SDK 檔不在 `realtime_focus.py` 的資料夾，或不是用 Python 3.11 執行（見第 2 節，另開 `.venv-eeg`） |
 | 找不到 / 連不上序列埠 | 照第 3 節重新確認埠號；Windows 要選「輸出」的那個 COM 埠；重新配對後埠號可能改變 |
 | 警告實際取樣率偏離 512 Hz | 判斷不可信；檢查藍牙連線與是否選對 COM 埠 |
 | 判斷一直偏向同一類 | 先做個人校正（`--calibrate 40`）；確認 raw 數值範圍與訓練資料（txt）相近 |

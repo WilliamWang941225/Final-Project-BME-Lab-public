@@ -1,4 +1,5 @@
 .venv/
+.venv-eeg/
 .tmp/
 .cache/
 .pytest_cache/
