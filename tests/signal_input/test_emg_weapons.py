@@ -3,7 +3,7 @@
 不需要硬體、不需要任何第三方套件。
 
 執行（在專案根目錄）：
-    python -m unittest discover -s tests/force_input -v
+    python -m pytest tests/signal_input -q
 """
 import unittest
 

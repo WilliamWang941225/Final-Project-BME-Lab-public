@@ -1,4 +1,4 @@
-# force_input：雙手 EMG 蓄力武器輸入（獨立版）
+# signal_input：雙手 EMG 蓄力武器輸入（獨立版）
 
 左手 EMG → 鈴鐺（藍色幽靈，鍵盤模擬 F）；右手 EMG → 提燈（琥珀色幽靈，鍵盤模擬 J）。
 本 PR 只加入獨立程式與基準測試，**不修改原本的遊戲程式**。
@@ -81,7 +81,7 @@
 3. 蓄滿後鎖定平均力量，可等待時機，放開才出招。
 4. 攻擊範圍 = `min_range + (max_range − min_range) × 鎖定力量`。
 
-## 基準結果（tests/force_input/test_emg_weapons.py）
+## 基準結果（tests/signal_input/test_emg_weapons.py）
 | 給定訊號 | 結果 |
 |---|---|
 | 鈴鐺，力量 0.6 持續 0.5 s 後放開 | 無攻擊 |
