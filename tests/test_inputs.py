@@ -1,0 +1,199 @@
+"""Input-source seam: hardware-style sources drive the same core as the keyboard."""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pygame
+import pytest
+
+from rail_escape import EventKind, GameConfig, GamePhase, GameSimulation, WeaponPhase
+from rail_escape.app import GameApp
+from rail_escape.inputs import (
+    CombinedInput, ForceStatus, InputSourceError, SignalSourceBase, SourceStatus, create_force_source,
+)
+from rail_escape.inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
+
+
+class FakeEMG(SignalSourceBase):
+    """Stands in for a serial EMG receiver: live levels and a connection flag."""
+
+    def __init__(self, rest_threshold=GameConfig().force_off):
+        self.rest_threshold = rest_threshold
+        self.left = self.right = 0.0
+        self.connected = True
+        self.closed = False
+
+    def sample(self, timestamp):
+        return (self.left, self.right) if self.connected else None
+
+    def status(self):
+        return ForceStatus(SourceStatus("Fake EMG", keyboard=False, connected=self.connected),
+                           self.left, self.right, max(self.left, self.right) >= self.rest_threshold)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def emg():
+    return FakeEMG()
+
+
+@pytest.fixture
+def app(monkeypatch, emg):
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    pygame.display.init()
+    pygame.display.set_mode((1, 1))
+    pygame.event.clear()
+    try:
+        yield GameApp(GameSimulation(GameConfig(spawn_interval=None)), force=emg)
+    finally:
+        pygame.display.quit()
+
+
+def pump(app, *events, elapsed=1 / 60):
+    for event in events:
+        pygame.event.post(event)
+    return app.advance(elapsed, pygame.event.get())
+
+
+def tap(key):
+    return pygame.event.Event(pygame.KEYDOWN, key=key), pygame.event.Event(pygame.KEYUP, key=key)
+
+
+def hold(app, frames):
+    events = []
+    for _ in range(frames):
+        events.extend(pump(app))
+    return events
+
+
+def test_hardware_strength_charges_and_casts_without_weapon_keys(app, emg):
+    pump(app, *tap(pygame.K_SPACE))
+    pump(app, *tap(pygame.K_f))  # F belongs to the keyboard mock, not this source
+    assert app.game.snapshot().left_weapon.phase is WeaponPhase.IDLE
+    emg.left = 0.6
+    hold(app, 60)
+    weapon = app.game.snapshot().left_weapon
+    assert weapon.phase is WeaponPhase.READY
+    assert weapon.mean == pytest.approx(0.6)
+    emg.left = 0.0
+    events = hold(app, 2)
+    assert [event.kind for event in events if event.kind is EventKind.ATTACK] == [EventKind.ATTACK]
+    assert app.game.snapshot().stats.shots == 1
+
+
+def test_signal_loss_pauses_and_resume_needs_reconnection_and_rest(app, emg):
+    pump(app, *tap(pygame.K_SPACE))
+    emg.left = 0.75
+    hold(app, 20)
+    emg.connected = False
+    pump(app)
+    frozen = app.game.snapshot()
+    assert frozen.phase is GamePhase.PAUSED
+    assert app.pause_reason == "signal"
+    assert frozen.left_weapon.phase is WeaponPhase.IDLE
+
+    pump(app, *tap(pygame.K_SPACE))
+    assert app.game.snapshot() == frozen
+    emg.connected = True
+    pump(app, *tap(pygame.K_SPACE))  # still flexed
+    assert app.game.snapshot() == frozen
+    emg.left = 0.0
+    pump(app, *tap(pygame.K_SPACE))
+    assert app.game.snapshot().phase is GamePhase.RUNNING
+    assert app.game.snapshot().stats.shots == 0
+
+
+def test_disconnected_source_cannot_start_a_run(app, emg):
+    emg.connected = False
+    pump(app, *tap(pygame.K_SPACE))
+    assert app.game.snapshot().phase is GamePhase.WAITING
+    assert not app.input.status().neutral
+
+
+def test_status_reports_source_and_live_levels(app, emg):
+    emg.left, emg.right = 0.4, 0.05
+    status = app.input.status()
+    assert status.force.source.name == "Fake EMG"
+    assert not status.force.source.keyboard
+    assert (status.left_force, status.right_force) == (0.4, 0.05)
+    assert status.release_required and not status.neutral
+
+
+def test_view_draws_hardware_sources_and_signal_loss(app, emg):
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7)
+        pump(app, *tap(pygame.K_SPACE))
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        connected = pygame.image.tobytes(screen, "RGB")
+        emg.connected = False
+        pump(app)
+        view.draw(app.game.snapshot(), app.input.status(), (), pause_reason=app.pause_reason)
+        assert pygame.image.tobytes(screen, "RGB") != connected
+    finally:
+        pygame.font.quit()
+
+
+def test_header_shortens_long_source_names_but_keeps_connection_state(app):
+    from rail_escape.view import GameView, HEADER_MODE_WIDTH, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7)
+        state = view.label(" · 訊號中斷", " · SIGNAL LOST")
+        names = "EMG /dev/tty.usbmodem14201 · EEG 9000 · Stroop (1/2=EEG)"
+        text = view._fit(names, 14, HEADER_MODE_WIDTH - view._font(14).size(state)[0]) + state
+        assert text.endswith("…" + state)
+        assert view._font(14).size(text)[0] <= HEADER_MODE_WIDTH
+        assert view._fit("EMG COM5", 14, HEADER_MODE_WIDTH) == "EMG COM5"
+    finally:
+        pygame.font.quit()
+
+
+def test_restart_resets_keyboard_settings_but_keeps_the_source(app, emg):
+    pump(app, *tap(pygame.K_3), *tap(pygame.K_r))
+    assert app.input.force is emg
+    assert app.input.brain.brain.value == "focus"
+
+
+def test_close_releases_sources():
+    emg = FakeEMG()
+    CombinedInput(KeyboardCommands(), KeyboardBrain(), emg).close()
+    assert emg.closed
+
+
+# Works with or without pyserial: either the package is missing or the port cannot be opened.
+UNAVAILABLE_PORT = "COM_DOES_NOT_EXIST"
+UNAVAILABLE_EMG = f"{UNAVAILABLE_PORT}|requirements-hardware"
+
+
+def test_factory_creates_keyboard_and_reports_unavailable_emg_port():
+    assert isinstance(create_force_source("keyboard", rest_threshold=0.1), KeyboardForce)
+    with pytest.raises(InputSourceError, match=UNAVAILABLE_EMG):
+        create_force_source(UNAVAILABLE_PORT, rest_threshold=0.1)
+
+
+def test_cli_rejects_unavailable_emg_source_before_opening_a_window():
+    project = Path(__file__).resolve().parents[1]
+    # The child prints Chinese; without UTF-8 mode a Windows pipe uses the locale code page (e.g. cp950).
+    result = subprocess.run([sys.executable, "-B", str(project / "run_game.py"), "--emg", UNAVAILABLE_PORT],
+                            capture_output=True, timeout=20, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONUTF8": "1"})
+    assert result.returncode == 2
+    assert re.search(UNAVAILABLE_EMG, result.stderr), result.stderr
+
+
+def test_input_contracts_do_not_import_pygame():
+    code = ("import sys; import rail_escape.inputs, rail_escape.inputs.factory; "
+            "assert 'pygame' not in sys.modules, 'pygame imported'")
+    project = Path(__file__).resolve().parents[1]
+    result = subprocess.run([sys.executable, "-B", "-c", code], cwd=project, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

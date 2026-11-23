@@ -1,7 +1,10 @@
-# signal_input：雙手 EMG 蓄力武器輸入（獨立版）
+# signal_input：雙手 EMG 蓄力武器輸入
 
 左手 EMG → 鈴鐺（藍色幽靈，鍵盤模擬 F）；右手 EMG → 提燈（琥珀色幽靈，鍵盤模擬 J）。
-本 PR 只加入獨立程式與基準測試，**不修改原本的遊戲程式**。
+
+**接遊戲**：`run_game.py --emg COM5` 由 `rail_escape/inputs/emg_serial.py` 使用這裡的 `EMGReader`，
+只取 0～1 的 `level`；蓄力、門檻與冷卻由遊戲核心負責（見 repo 根目錄 `README.md` 的「輸入來源」）。
+下面的 `emg_weapons.py`／`emg_bridge.py`／`emg_weapons_demo.py` 是獨立的示範版蓄力邏輯，遊戲本身不使用。
 
 ## 檔案
 | 檔案 | 用途 |
@@ -52,7 +55,8 @@
 斷線時 `level` 會停在最後的值，所以使用前一定要先看 `connected`。USB 重新接上後會自動重開序列埠
 （每 0.2 s 試一次）；Arduino 重開機後約 1 s 完成直流校準，資料就會恢復。
 
-遊戲端一般不需直接使用它，改用 `emg_bridge.py` 的 `EMGWeaponInput`（內部會自動建立 `EMGReader` 並校準）。
+遊戲透過 `rail_escape/inputs/emg_serial.py` 使用它（`run_game.py --emg COM5`，開視窗前會在終端機校準）；
+獨立示範則用 `emg_bridge.py` 的 `EMGWeaponInput`（內部同樣會建立 `EMGReader` 並校準）。
 
 **注意**：序列埠一次只能被一個程式開啟。執行時請先關閉 Arduino IDE 的 Serial Monitor，也不要同時開其他會連 Arduino 的程式。
 

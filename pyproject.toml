@@ -11,12 +11,18 @@ dependencies = ["pygame-ce>=2.5.3,<3", "shapely>=2.0,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<10"]
+hardware = ["pyserial>=3.5,<4"]
+# scikit-learn is pinned: the bundled .joblib models were saved with 1.9.1.
+eeg = ["pyserial>=3.5,<4", "scipy>=1.17,<2", "scikit-learn==1.9.1", "joblib>=1.6,<2"]
 
 [project.scripts]
 rail-escape = "rail_escape.app:main"
 
 [tool.setuptools.packages.find]
 include = ["rail_escape*"]
+
+[tool.setuptools.package-data]
+"rail_escape.signal_input" = ["*.joblib", "*.md", "*.txt", "arduino/**/*.ino"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

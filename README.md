@@ -19,7 +19,7 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | 按鍵 | 操作 |
 | --- | --- |
 | `Space` | 開始、暫停或繼續 |
-| `1` / `2` / `3` | Relax／Focus／Stroop：礦車快／中／慢 |
+| `1` / `2` / `3` | Relax／Focus／Stroop：礦車快／中／慢（EEG 模式：`3` 強制 Stroop，`1`／`2` 交回腦波） |
 | 按住 `F`，再放開 | 左手鈴鐺蓄力；蓄滿後放開，發出圓形攻擊 |
 | 按住 `J`，再放開 | 右手提燈蓄力；蓄滿後放開，朝適用目標發出扇形攻擊 |
 | `Q` / `E` | 左手模擬力量減少／增加 10% |
@@ -51,11 +51,68 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | `rail_escape/geometry.py` | 鐵軌、範圍與接觸幾何 |
 | `rail_escape/weapons.py` | 各手蓄力、平均力量、冷卻與攻擊策略 |
 | `rail_escape/simulation.py` | 唯一修改遊戲世界的核心 |
-| `rail_escape/keyboard.py` | 將鍵盤轉成標準化輸入 |
+| `rail_escape/inputs/base.py` | 輸入來源介面（`ForceSource`、`BrainSource`）與 `InputStatus`；不匯入 Pygame |
+| `rail_escape/inputs/combined.py` | 組合指令鍵、腦波來源與力量來源，產生核心使用的 `InputFrame` |
+| `rail_escape/inputs/keyboard.py` | 鍵盤指令鍵、腦波／力量的鍵盤模擬來源，以及 EEG 模式下的 Stroop 按鍵覆寫 |
+| `rail_escape/inputs/emg_serial.py` | 序列埠 EMG 力量來源（`--emg COM5`）；不匯入 Pygame |
+| `rail_escape/inputs/eeg_udp.py` | UDP 腦波來源（`--eeg udp`），接收 `realtime_focus.py` 的結果；不匯入 Pygame |
+| `rail_escape/inputs/factory.py` | 依 `--emg`／`--eeg` 參數建立力量／腦波來源 |
+| `rail_escape/signal_input/` | EMG（Arduino）與 EEG（BrainLink 專注／放鬆分類）訊號處理；說明見該資料夾的 `README.md`、`README_eeg.md` |
 | `rail_escape/view.py` | 等角森林畫面、鏡頭、HUD 與視覺回饋 |
 | `rail_escape/app.py` | 視窗事件與固定步進遊戲迴圈 |
 
-遊戲核心不匯入 Pygame。後續 EEG／EMG 接收器可以在輸入邊界產生相同格式的標準化資料，沿用目前玩法規則。
+遊戲核心不匯入 Pygame。EEG／EMG 來源在輸入邊界產生相同格式的標準化資料，沿用目前玩法規則。
+
+## 輸入來源
+
+指令鍵（Space、R、H、Esc）固定由鍵盤處理；腦波狀態與左右手力量來自可替換的來源：
+
+```text
+KeyboardCommands ─┐
+BrainSource ──────┼─> CombinedInput ─> InputFrame ─> GameSimulation（門檻、蓄力、冷卻）
+ForceSource ──────┘        └─> InputStatus ─> GameView（HUD、連線狀態）
+```
+
+- 來源只回報標準化數值：腦波狀態，以及左右手 0～1 的力量。用力／放開門檻、蓄力與冷卻只在核心的 `GameConfig` 設定，不要在來源中再做一次門檻判斷。
+- `sample(timestamp)` 回傳 `None` 表示目前沒有有效輸入。硬體來源停止收到資料時，`status()` 應回報 `connected=False`；遊戲會以「訊號中斷」暫停，訊號恢復且雙手放鬆後才能按 Space 繼續。
+- 啟動參數 `--emg` 選擇力量來源、`--eeg` 選擇腦波來源，預設都是 `keyboard`，可以分開切換：
+
+```powershell
+.\.venv\Scripts\python.exe run_game.py                          # 全部鍵盤模擬（預設）
+.\.venv\Scripts\python.exe run_game.py --emg COM5               # 雙手力量來自 Arduino EMG
+.\.venv\Scripts\python.exe run_game.py --eeg udp                # 腦波狀態來自 realtime_focus.py（UDP 9000）
+.\.venv\Scripts\python.exe run_game.py --emg COM5 --eeg udp     # 兩者都用硬體
+```
+
+### EMG（`--emg COM5`）
+
+先安裝 `pyserial`，Arduino 燒錄 `rail_escape/signal_input/arduino/emg_to_pc_dual/emg_to_pc_dual.ino`：
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-hardware.txt
+```
+
+開遊戲時會先在終端機做 4 段校準（左手放鬆／用力、右手放鬆／用力），完成後才開視窗。來源只回報 0～1 的力量；用力／放開門檻仍由 `GameConfig.force_on`／`force_off` 決定。超過 0.25 秒沒收到資料（例如 USB 被拔掉）就視為訊號中斷，遊戲暫停；接回後會自動重開序列埠。
+
+### EEG（`--eeg udp`）
+
+腦波分類在另一個終端機執行，結果用本機 UDP 傳給遊戲。接真實 BrainLink 時，官方 SDK 只能在 **Python 3.11** 載入，所以要另開 `.venv-eeg`（詳見 `rail_escape/signal_input/README_eeg.md`）：
+
+```powershell
+# 終端機 A（只需設定一次）
+py -3.11 -m venv .venv-eeg
+.\.venv-eeg\Scripts\python.exe -m pip install -r requirements-eeg.txt
+# 終端機 A：個人校正 40 秒×2 後開始送出結果（不要加 --fast，保留遲滯）
+.\.venv-eeg\Scripts\python.exe rail_escape\signal_input\realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <BrainLink COM 埠> --calibrate 40 --udp 127.0.0.1:9000
+
+# 終端機 B
+.\.venv\Scripts\python.exe run_game.py --eeg udp
+```
+
+- 分類器只分得出 Relax／Focus。EEG 模式下按 `3` 強制切到 **Stroop**，按 `1` 或 `2` 交回腦波控制；HUD 的來源名稱會顯示目前模式。
+- 還沒收到資料、超過 2 秒沒有更新，或分類程式回報訊號無效（電極接觸不良）時，遊戲不會開始或以「訊號中斷」暫停。
+- 跨受試者準確率約 70%，個人校正後約 78%（見 `README_eeg.md` 第 9 節），難度設計要能容忍判斷錯誤；隨時可改回 `--eeg keyboard`。
+- 不接頭戴裝置也能測試整條路徑：終端機 A 改用 `--source replay --file <512 Hz 單欄 txt>`，在遊戲的 `.venv` 安裝 `requirements-eeg.txt` 即可執行。
 
 平衡參數與武器設定集中在 `model.py` 的設定資料類別；它們是原型初值，仍需透過遊玩調整。
 
@@ -81,6 +138,8 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -B -m pytest -q
 ```
+
+沒裝 `requirements-hardware.txt`／`requirements-eeg.txt` 時，需要 pyserial 或 scipy 的測試會顯示 skipped；兩者都裝才會跑完全部測試。
 
 無視窗的畫面檢查：
 
