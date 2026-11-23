@@ -59,7 +59,7 @@ def test_no_packets_means_no_input_and_disconnected(sources):
     assert source.sample(0.0) is None
     status = source.status()
     assert not status.connected and not status.keyboard
-    assert status.name == f"EEG UDP {source.port}"
+    assert status.name == f"EEG {source.port}"
 
 
 @pytest.mark.parametrize("state, brain", [("Focus", BrainState.FOCUS), ("Relax", BrainState.RELAX)])
@@ -92,11 +92,11 @@ def test_key_3_forces_stroop_and_1_or_2_return_to_eeg(sources, sender):
     brain = StroopOverrideBrain(sources())
     send(sender, brain.inner, "Focus")
     assert wait_for(lambda: brain.sample(0.0), BrainState.FOCUS)
-    assert brain.status().name.endswith("3 = Stroop")
+    assert brain.status().name.endswith("3=Stroop")
 
     assert any([brain.handle_event(e, focus_lost=False) for e in key(pygame.K_3)])
     assert brain.sample(0.0) is BrainState.STROOP
-    assert "Stroop (1/2 = EEG)" in brain.status().name
+    assert "Stroop (1/2=EEG)" in brain.status().name
 
     for k in (pygame.K_1, pygame.K_2):               # either key hands control back; neither forces Relax
         for e in key(pygame.K_3):

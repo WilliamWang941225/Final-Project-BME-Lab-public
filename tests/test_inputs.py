@@ -142,6 +142,22 @@ def test_view_draws_hardware_sources_and_signal_loss(app, emg):
         pygame.font.quit()
 
 
+def test_header_shortens_long_source_names_but_keeps_connection_state(app):
+    from rail_escape.view import GameView, HEADER_MODE_WIDTH, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7)
+        state = view.label(" · 訊號中斷", " · SIGNAL LOST")
+        names = "EMG /dev/tty.usbmodem14201 · EEG 9000 · Stroop (1/2=EEG)"
+        text = view._fit(names, 14, HEADER_MODE_WIDTH - view._font(14).size(state)[0]) + state
+        assert text.endswith("…" + state)
+        assert view._font(14).size(text)[0] <= HEADER_MODE_WIDTH
+        assert view._fit("EMG COM5", 14, HEADER_MODE_WIDTH) == "EMG COM5"
+    finally:
+        pygame.font.quit()
+
+
 def test_restart_resets_keyboard_settings_but_keeps_the_source(app, emg):
     pump(app, *tap(pygame.K_3), *tap(pygame.K_r))
     assert app.input.force is emg

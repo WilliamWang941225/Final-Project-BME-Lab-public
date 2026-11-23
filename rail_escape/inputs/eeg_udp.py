@@ -37,7 +37,7 @@ class EEGBrainSource(SignalSourceBase):
         return STATES.get(self.receiver.state)
 
     def status(self) -> SourceStatus:
-        return SourceStatus(f"EEG UDP {self.port}", keyboard=False, connected=self._live())
+        return SourceStatus(f"EEG {self.port}", keyboard=False, connected=self._live())
 
     def close(self) -> None:
         self.receiver.close()

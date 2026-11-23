@@ -127,7 +127,7 @@ class StroopOverrideBrain:
 
     def status(self) -> SourceStatus:
         inner = self.inner.status()
-        hint = "Stroop (1/2 = EEG)" if self.stroop else "3 = Stroop"
+        hint = "Stroop (1/2=EEG)" if self.stroop else "3=Stroop"
         return SourceStatus(f"{inner.name} · {hint}", keyboard=False, connected=inner.connected)
 
     def suspend(self):

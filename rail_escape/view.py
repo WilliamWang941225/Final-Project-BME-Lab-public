@@ -24,6 +24,8 @@ PANEL = (15, 34, 36)
 BORDER = (49, 80, 74)
 INK = (8, 20, 25)
 FLOOR = ((30, 58, 51), (28, 54, 49), (27, 53, 47), (32, 60, 52), (29, 56, 50))
+HEADER_MODE_WIDTH = 280   # input-source line under the title; the progress label starts at x=333
+BRAIN_GUIDE_WIDTH = 400   # caption under the brain-state buttons, inside the right panel
 
 MODE_LABELS = {
     BrainState.RELAX: ("1", "Relax"),
@@ -67,13 +69,25 @@ class GameView:
     def label(self, zh: str, en: str) -> str:
         return zh if self._chinese_font else en
 
-    def _text(self, text: str, x: int, y: int, size: int, color=TEXT, *, bold=False, center=False):
+    def _font(self, size: int, bold=False) -> pygame.font.Font:
         key = size, bold
         if key not in self._fonts:
             font = pygame.font.Font(self._font_file, size)
             font.set_bold(bold)
             self._fonts[key] = font
-        glyph = self._fonts[key].render(text, True, color)
+        return self._fonts[key]
+
+    def _fit(self, text: str, size: int, max_width: int, *, bold=False) -> str:
+        """Shorten text with an ellipsis so it renders within max_width pixels."""
+        font = self._font(size, bold)
+        if font.size(text)[0] <= max_width:
+            return text
+        while text and font.size(text + "…")[0] > max_width:
+            text = text[:-1]
+        return text.rstrip(" ·") + "…"
+
+    def _text(self, text: str, x: int, y: int, size: int, color=TEXT, *, bold=False, center=False):
+        glyph = self._font(size, bold).render(text, True, color)
         if center:
             x -= glyph.get_width() // 2
         self.screen.blit(glyph, (x, y))
@@ -329,12 +343,15 @@ class GameView:
         elif inputs.force.source.keyboard and inputs.brain.keyboard:
             mode = self.label("鍵盤模擬", "KEYBOARD CONTROLS")
         else:
-            names = f"{inputs.force.source.name} · {inputs.brain.name}"
             if inputs.connected:
-                mode = self.label(f"{names} · 已連線", f"{names} · CONNECTED")
+                state = self.label(" · 已連線", " · CONNECTED")
             else:
-                mode = self.label(f"{names} · 訊號中斷", f"{names} · SIGNAL LOST")
+                state = self.label(" · 訊號中斷", " · SIGNAL LOST")
                 mode_color = PURPLE
+            # Long source names (ports, EEG mode hints) must not run into the progress bar;
+            # shorten the names, never the connection state.
+            room = HEADER_MODE_WIDTH - self._font(14).size(state)[0]
+            mode = self._fit(f"{inputs.force.source.name} · {inputs.brain.name}", 14, room) + state
         self._text(mode, 41, 55, 14, mode_color)
         self._text(self.label("沿軌道前往出口", "ROUTE TO EXIT"), 333, 31, 15, MUTED)
         self._text(f"{snapshot.progress:.0%}", 700, 26, 21, TEAL, bold=True)
@@ -407,7 +424,9 @@ class GameView:
             self._text(text, x + 63, 608, 16, TEAL if active else MUTED, bold=active, center=True)
         mode_guide = self.label("快／中／慢", "Fast / medium / slow")
         if not inputs.brain.keyboard:
-            mode_guide = self.label(f"{inputs.brain.name}  ·  快／中／慢", f"{inputs.brain.name}  ·  Fast / medium / slow")
+            speeds = self.label("  ·  快／中／慢", "  ·  Fast / medium / slow")
+            room = BRAIN_GUIDE_WIDTH - self._font(14).size(speeds)[0]
+            mode_guide = self._fit(inputs.brain.name, 14, room) + speeds
         if snapshot.slow_remaining:
             mode_guide = self.label(f"附身減速剩餘 {snapshot.slow_remaining:.1f} 秒",
                                     f"Possessed for {snapshot.slow_remaining:.1f} s")
