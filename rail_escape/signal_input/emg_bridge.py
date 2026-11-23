@@ -1,7 +1,7 @@
 """
 emg_bridge.py —— 給 pygame 遊戲使用的 EMG 蓄力武器介面
 
-    from emg_bridge import EMGWeaponInput
+    from rail_escape.signal_input.emg_bridge import EMGWeaponInput
     emg = EMGWeaponInput(port="COM5")      # 沒接硬體：EMGWeaponInput(sim=True)，用 F / J 鍵模擬
     emg.start()                            # 在終端機做 4 段校準；請在開 pygame 視窗之前呼叫
 
@@ -21,7 +21,10 @@ import queue
 import threading
 import time
 
-from emg_weapons import WeaponSystem
+if __package__:                                   # imported as rail_escape.signal_input.emg_bridge
+    from .emg_weapons import WeaponSystem
+else:                                             # imported by a script in this folder
+    from emg_weapons import WeaponSystem
 
 
 class EMGWeaponInput:
@@ -46,7 +49,10 @@ class EMGWeaponInput:
 
     def start(self):
         if not self.sim:
-            from emg_game_input_dual import EMGReader     # sim 模式不需要 pyserial / numpy
+            if __package__:                               # sim 模式不需要 pyserial / numpy
+                from .emg_game_input_dual import EMGReader
+            else:
+                from emg_game_input_dual import EMGReader
             self._emg = EMGReader(self.port, smooth=self.smooth,
                                   on_th=self.on_th, off_th=self.off_th)
             self._emg.calibrate()

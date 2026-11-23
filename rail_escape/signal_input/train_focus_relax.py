@@ -18,9 +18,9 @@ train_focus_relax.py -- 用多位受試者的資料訓練「專注 (Focus) vs �
 
 這裡「即時」指逐窗判斷，不使用 B-1 (B-1 需要整批資料與已知類別比例)。
 
-用法
-    python train_focus_relax.py --dataset bci_dataset_115-1_anon
-    python train_focus_relax.py --dataset ... --quick      # 跳過調參，用預設參數 (快很多)
+用法 (在 repo 根目錄；--out / --summary 只寫檔名時，會存到這個資料夾，realtime_focus.py 才找得到)
+    python rail_escape/signal_input/train_focus_relax.py --dataset bci_dataset_115-1_anon
+    python rail_escape/signal_input/train_focus_relax.py --dataset ... --quick      # 跳過調參 (快很多)
 """
 import argparse
 import glob
@@ -28,6 +28,7 @@ import os
 import re
 import time
 import warnings
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -40,7 +41,19 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-import bci_core as core
+if __package__:                                   # imported as rail_escape.signal_input.train_focus_relax
+    from . import bci_core as core
+else:                                             # python rail_escape/signal_input/train_focus_relax.py
+    import bci_core as core
+
+HERE = Path(__file__).resolve().parent
+
+
+def in_this_folder(path):
+    """A bare file name is saved next to this script; a path with folders is used as given."""
+    p = Path(path)
+    return HERE / p if p.parent == Path(".") else p
+
 
 warnings.filterwarnings("ignore")
 SEED = 42
@@ -228,11 +241,12 @@ def main():
         loso_mean=float(results[best]["accs"].mean()), loso_std=float(results[best]["accs"].std()),
         n_subjects=int(len(subs)),
     )
-    joblib.dump(bundle, args.out)
-    out(f"\n最終模型: {best} {final_params}  (用全部 {len(subs)} 人訓練) -> {args.out}")
-    with open(args.summary, "w", encoding="utf-8") as fh:
+    model_path, summary_path = in_this_folder(args.out), in_this_folder(args.summary)
+    joblib.dump(bundle, model_path)
+    out(f"\n最終模型: {best} {final_params}  (用全部 {len(subs)} 人訓練) -> {model_path.name}")
+    with open(summary_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    print(f"摘要已存到 {args.summary}  (共 {time.time() - t0:.0f} 秒)")
+    print(f"模型已存到 {model_path}\n摘要已存到 {summary_path}  (共 {time.time() - t0:.0f} 秒)")
 
 
 if __name__ == "__main__":

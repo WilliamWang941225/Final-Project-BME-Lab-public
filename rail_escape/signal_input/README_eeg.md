@@ -59,22 +59,22 @@ pip install -r requirements-eeg.txt
 
 ```
 # 接 BrainLink，先個人校正（每個狀態 40 秒），低延遲模式，輸出同時送給遊戲
-python realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40 --fast --udp 127.0.0.1:9000
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40 --fast --udp 127.0.0.1:9000
 
 # 不校正，直接用群體模型
-python realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
 
 # 沒有頭戴裝置時，用錄好的檔案當串流測試 (--speed 0 = 不等待)
-python realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file 某個錄音.txt --speed 0
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file 某個錄音.txt --speed 0
 
 # 重播 + 用檔案做個人校正
-python realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file test.txt --calib-relax relax.txt --calib-focus focus.txt
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file test.txt --calib-relax relax.txt --calib-focus focus.txt
 
 # 從標準輸入讀 (每行一個原始取樣值)，可接任何自己的擷取程式
-python realtime_focus.py --model focus_relax_model_3s.joblib --source stdin < raw_values.txt
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source stdin < raw_values.txt
 ```
 
-請先 `cd` 到這個資料夾再執行（模型檔與 `bci_core` 用相對路徑找）。
+以上都在 repo 根目錄執行；`--model` 只寫檔名時，會到 `realtime_focus.py` 所在的資料夾找模型檔，所以在任何資料夾執行都可以。
 
 ### 參數
 
@@ -137,12 +137,12 @@ python realtime_focus.py --model focus_relax_model_3s.joblib --source stdin < ra
 兩個程式分開跑、在同一台電腦上，用 UDP 傳遞：
 
 1. 終端機 A：執行第 4 節的指令（含 `--udp 127.0.0.1:9000`），完成校正，看到「即時判斷開始」。
-2. 終端機 B：執行遊戲（範例：`python pygame_eeg_demo.py`）。
+2. 終端機 B：執行遊戲（範例：`python rail_escape/signal_input/pygame_eeg_demo.py`）。
 
 ### `brain_receiver.py`
 
 ```python
-from brain_receiver import BrainReceiver
+from rail_escape.signal_input.brain_receiver import BrainReceiver
 brain = BrainReceiver(port=9000)            # host 預設 127.0.0.1，timeout 預設 2 秒
 
 while running:
@@ -167,7 +167,7 @@ while running:
 
 ### `pygame_eeg_demo.py`
 
-執行 `python pygame_eeg_demo.py`，球的高度與能量條跟著 `display`。沒收到腦波資料時，按住空白鍵可模擬專注，方便沒戴頭戴裝置時開發。
+執行 `python rail_escape/signal_input/pygame_eeg_demo.py`，球的高度與能量條跟著 `display`。沒收到腦波資料時，按住空白鍵可模擬專注，方便沒戴頭戴裝置時開發。
 
 ### 設計建議
 
@@ -189,13 +189,13 @@ while running:
 
 ```
 # 完整訓練 (巢狀調參 + 巢狀 LOSO；單核心 CPU 約 5 分鐘)
-python train_focus_relax.py --dataset <資料夾>
+python rail_escape/signal_input/train_focus_relax.py --dataset <資料夾>
 
 # 快速版 (不調參，約 30 秒)
-python train_focus_relax.py --dataset <資料夾> --quick
+python rail_escape/signal_input/train_focus_relax.py --dataset <資料夾> --quick
 
 # 3 秒窗版本 (窗數多一倍，建議只比較 LR,LDA 以節省時間)
-python train_focus_relax.py --dataset <資料夾> --window-seconds 3 --overlap 0.6667 --nperseg 512 --models LR,LDA --out focus_relax_model_3s.joblib --summary results_focus_relax_3s.txt
+python rail_escape/signal_input/train_focus_relax.py --dataset <資料夾> --window-seconds 3 --overlap 0.6667 --nperseg 512 --models LR,LDA --out focus_relax_model_3s.joblib --summary results_focus_relax_3s.txt
 ```
 
 | 參數 | 說明 | 預設 |

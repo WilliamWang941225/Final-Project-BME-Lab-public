@@ -20,11 +20,11 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 個人校正 (選用，--calibrate 秒數)：先錄 Relax、再錄 Focus 各 N 秒 (建議 40 秒)，
 程式會訓練一個個人模型，與群體模型各占 50% 混合 (評估結果見 results_focus_relax.txt)。
 
-範例
-  python realtime_focus.py --source replay --file test.txt --speed 0
-  python realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
-  python realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
-  python realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
+範例 (在 repo 根目錄；--model 只寫檔名時，會到這個資料夾找)
+  python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --speed 0
+  python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
 """
 import argparse
 import collections
@@ -34,6 +34,7 @@ import socket
 import sys
 import threading
 import time
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -41,7 +42,21 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-import bci_core as core
+if __package__:                                   # imported as rail_escape.signal_input.realtime_focus
+    from . import bci_core as core
+else:                                             # python rail_escape/signal_input/realtime_focus.py
+    import bci_core as core
+
+HERE = Path(__file__).resolve().parent
+
+
+def resolve_model(path):
+    """Use the path as given if it exists; otherwise look for that file name in this folder."""
+    p = Path(path)
+    if p.exists():
+        return p
+    local = HERE / p.name
+    return local if local.exists() else p
 
 
 # ====================================================================== engine
@@ -216,9 +231,9 @@ class BrainLinkSource(QueueSource):
         parser = BrainLinkParser(eeg_cb, eeg_extend_cb, gyro_cb, rr_cb, raw_cb)
         parser.parse(bytes)         # raw_cb(int) 每個原始取樣點呼叫一次
     使用前提：
-      * BrainLinkParser.pyd (Windows) 或 .so (macOS) 放在同一個資料夾，且 Python 版本要符合
-        (README 寫 Python 3.11)。
-      * pip install pyserial
+      * BrainLinkParser.pyd (Windows) 或 .so (macOS) 放在同一個資料夾，且要用 Python 3.11 執行
+        (官方 .pyd 連結的是 python311.dll，其他版本無法 import)。
+      * pip install -r requirements-eeg.txt (含 pyserial)
       * Windows 要選「輸出 (outgoing)」的那個 COM 埠 (README 的 FAQ 有說明)。
     尚未用實機測試 (我沒有硬體)；接線邏輯用模擬的序列埠 / 解析器驗證過。
     """
@@ -232,6 +247,8 @@ class BrainLinkSource(QueueSource):
 
     def start(self):
         import serial                              # pip install pyserial
+        if str(HERE) not in sys.path:              # SDK 檔放在這個資料夾
+            sys.path.insert(0, str(HERE))
         from BrainLinkParser import BrainLinkParser
 
         noop = lambda *a: None
@@ -284,8 +301,12 @@ def bar(p, width=20):
 
 
 def main():
+    # 輸出導向檔案 / pipe 時，Windows 用系統編碼 (例如 cp950)，進度條的 █░ 會讓 print 當掉。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="focus_relax_model.joblib")
+    ap.add_argument("--model", default="focus_relax_model.joblib",
+                    help="模型檔；只寫檔名時會在 realtime_focus.py 所在資料夾尋找")
     ap.add_argument("--source", choices=["replay", "stdin", "brainlink"], default="replay")
     ap.add_argument("--file", help="replay 用的單欄 txt")
     ap.add_argument("--speed", type=float, default=1.0, help="replay 播放速度；0 = 不等待")
@@ -306,7 +327,7 @@ def main():
     if args.fast:
         args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.5, 0.5
 
-    bundle = joblib.load(args.model)
+    bundle = joblib.load(resolve_model(args.model))
     engine = FocusEngine(bundle, hop_seconds=args.hop, ema=args.ema, hi=args.hi, lo=args.lo)
     print(f"模型: {bundle['model_name']}  (用 {bundle['n_subjects']} 人訓練, "
           f"LOSO 準確率 {bundle['loso_mean']:.3f} +/- {bundle['loso_std']:.3f})")

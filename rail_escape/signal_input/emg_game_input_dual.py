@@ -1,10 +1,11 @@
 """
 emg_game_input_dual.py —— 讀取雙通道 EMG（Arduino）、4 段校準、正規化成 0~1
 
-單獨測試（只看左右手力度條，不開遊戲）：
-    python emg_game_input_dual.py --port COM5
+單獨測試（只看左右手力度條，不開遊戲；在 repo 根目錄）：
+    python rail_escape/signal_input/emg_game_input_dual.py --port COM5
 
 在程式中使用：
+    from rail_escape.signal_input.emg_game_input_dual import EMGReader
     emg = EMGReader("COM5"); emg.calibrate()
     emg.left.level, emg.left.active      # 左手 0~1 / 是否用力
     emg.right.level, emg.right.active    # 右手 0~1 / 是否用力

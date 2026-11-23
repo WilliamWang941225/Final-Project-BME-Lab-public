@@ -3,16 +3,20 @@ emg_weapons_demo.py —— 雙手 EMG 蓄力武器測試畫面（pygame）
 藍色幽靈 = 左手鈴鐺 [F]，琥珀色幽靈 = 右手提燈 [J]
 
 安裝：   pip install pyserial==3.5   (pygame-ce、numpy 已在 requirements.txt；不要另裝 pygame)
-真實 EMG： python emg_weapons_demo.py --port COM5
-鍵盤模擬： python emg_weapons_demo.py --sim
+真實 EMG： python rail_escape/signal_input/emg_weapons_demo.py --port COM5
+鍵盤模擬： python rail_escape/signal_input/emg_weapons_demo.py --sim
           按住 F = 左手用力，按住 J = 右手用力；數字鍵 1~5 設定模擬力量 20%~100%
 """
 import argparse
 
 import pygame
 
-from emg_bridge import EMGWeaponInput
-from emg_weapons import IDLE, CHARGING, READY
+if __package__:
+    from .emg_bridge import EMGWeaponInput
+    from .emg_weapons import IDLE, CHARGING, READY
+else:                                             # python rail_escape/signal_input/emg_weapons_demo.py
+    from emg_bridge import EMGWeaponInput
+    from emg_weapons import IDLE, CHARGING, READY
 
 BLUE, AMBER = (90, 150, 255), (255, 180, 40)
 STATE_TEXT = {IDLE: "待機", CHARGING: "蓄力中", READY: "蓄滿！放開出招"}

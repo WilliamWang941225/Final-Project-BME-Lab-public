@@ -13,11 +13,13 @@
 | `emg_weapons_demo.py` | pygame 測試畫面（`--sim` 用 F / J 模擬） |
 
 ## 執行
+以下指令都在 repo 根目錄、專案的虛擬環境中執行。
+
     pip install pyserial==3.5     # pygame-ce、numpy 已在 requirements.txt；不要另裝 pygame（會覆蓋 pygame-ce）
     python rail_escape/signal_input/emg_weapons_demo.py --sim          # 無感測器，鍵盤模擬
     python rail_escape/signal_input/emg_weapons_demo.py --port COM_    # 接 Arduino
     python rail_escape/signal_input/emg_game_input_dual.py --port COM_ # 只測 EMG 讀取與校準（不開遊戲）
-    python -m unittest discover -s tests/signal_input -v               # 基準測試（免硬體）
+    python -m pytest tests/signal_input -q                             # 基準測試（免硬體）
 
 ## emg_game_input_dual.py 用法
 讀取 Arduino 送來的 `左RMS,右RMS`，完成校準後輸出左右手各自的力度（0~1）。
@@ -39,7 +41,7 @@
 
 **在程式中使用**：
 
-    from emg_game_input_dual import EMGReader
+    from rail_escape.signal_input.emg_game_input_dual import EMGReader
     emg = EMGReader("COM_")
     emg.calibrate()
     emg.left.level, emg.left.active      # 左手：力度 0~1 / 是否用力

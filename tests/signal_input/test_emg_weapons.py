@@ -5,12 +5,9 @@
 執行（在專案根目錄）：
     python -m unittest discover -s tests/force_input -v
 """
-import os
-import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "rail_escape", "signal_input"))
-from emg_weapons import ChargeWeapon, WeaponSystem, IDLE, CHARGING, READY  # noqa: E402
+from rail_escape.signal_input.emg_weapons import ChargeWeapon, WeaponSystem, IDLE, CHARGING, READY
 
 DT = 0.02  # 秒，模擬 50 Hz
 
