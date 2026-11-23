@@ -1,0 +1,18 @@
+# EEG focus/relax pipeline: realtime_focus.py, train_focus_relax.py and the EEG tests.
+#
+# Game environment (Python 3.12, setup.cmd's .venv):
+#   .venv\Scripts\python.exe -m pip install -r requirements-eeg.txt
+#
+# BrainLink headset: the official BrainLinkParser.pyd links python311.dll, so
+# realtime_focus.py --source brainlink must run under Python 3.11 in its own venv:
+#   py -3.11 -m venv .venv-eeg
+#   .venv-eeg\Scripts\python.exe -m pip install -r requirements-eeg.txt
+# numpy 2.5 / scipy 1.18 have no Python 3.11 builds, hence the markers below.
+# scikit-learn stays at 1.9.1 everywhere: the .joblib models were saved with it.
+numpy==2.5.5; python_version >= "3.12"
+numpy==2.4.6; python_version < "3.12"
+scipy==1.18.1; python_version >= "3.12"
+scipy==1.17.1; python_version < "3.12"
+scikit-learn==1.9.1
+joblib==1.6.0
+pyserial==3.5

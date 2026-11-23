@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""
+realtime_focus.py -- 即時「專注 / 放鬆」判斷
+
+做法：保留最近 5 秒的 512 Hz 原始訊號 (環形緩衝)，每隔 hop 秒 (預設 1 秒) 用
+bci_core 算同樣的 6 維特徵，丟進 train_focus_relax.py 訓練好的模型，輸出
+P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
+
+延遲：第一個輸出要等累積 5 秒資料；之後每 hop 秒更新一次，反映的是「最近 5 秒」。
+
+輸出
+  p_focus : 0~1 的連續值 (可直接當遊戲 / 裝置的控制量)
+  state   : "Focus" / "Relax"，有遲滯 (>=hi 才轉 Focus，<=lo 才轉 Relax)，避免閃爍
+
+資料來源 (--source)
+  replay    : 把一個 txt (單欄 EEG，512 Hz) 當成即時串流播放，用來測試
+  stdin     : 從標準輸入逐行讀取數值 (任何擷取程式都能 pipe 進來)
+  brainlink : 藍牙序列埠 + BrainLinkParser-Python  (依官方 README 實作，未用實機測試)
+
+個人校正 (選用，--calibrate 秒數)：先錄 Relax、再錄 Focus 各 N 秒 (建議 40 秒)，
+程式會訓練一個個人模型，與群體模型各占 50% 混合 (評估結果見 results_focus_relax.txt)。
+
+範例 (在 repo 根目錄；--model 只寫檔名時，會到這個資料夾找)
+  python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --speed 0
+  python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
+"""
+import argparse
+import collections
+import json
+import queue
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+import joblib
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+if __package__:                                   # imported as rail_escape.signal_input.realtime_focus
+    from . import bci_core as core
+else:                                             # python rail_escape/signal_input/realtime_focus.py
+    import bci_core as core
+
+HERE = Path(__file__).resolve().parent
+
+
+def resolve_model(path):
+    """Use the path as given if it exists; otherwise look for that file name in this folder."""
+    p = Path(path)
+    if p.exists():
+        return p
+    local = HERE / p.name
+    return local if local.exists() else p
+
+
+# ====================================================================== engine
+class FocusEngine:
+    def __init__(self, bundle, hop_seconds=1.0, ema=0.5, hi=0.6, lo=0.4):
+        self.bundle = bundle
+        self.pipe = bundle["pipeline"]
+        self.fs = int(bundle["fs"])
+        self.window_seconds = float(bundle["window_seconds"])
+        self.overlap_ratio = float(bundle["overlap_ratio"])
+        self.mode = bundle.get("feature_mode", "meanpsd")   # 舊模型檔沒有這個欄位
+        self.nperseg = int(bundle.get("nperseg", core.NPERSEG))
+        self.win = int(self.window_seconds * self.fs)
+        self.hop = max(1, int(hop_seconds * self.fs))
+        self.ema, self.hi, self.lo = ema, hi, lo
+        self.personal = None
+        self.reset()
+
+    def reset(self):
+        self.buf = collections.deque(maxlen=self.win)
+        self.since = 0
+        self.n_total = 0
+        self.p_smooth = None
+        self.state = None
+
+    # ---- optional personal calibration -------------------------------------
+    def calibrate(self, relax, focus, skip_seconds=3.0, min_windows=5):
+        """relax / focus: 各一段連續的原始訊號 (1-D)。前 skip_seconds 秒丟掉 (狀態轉換期)。"""
+        X, y = [], []
+        for arr, label in ((relax, 0), (focus, 1)):
+            arr = np.asarray(arr, dtype=np.float64)[int(skip_seconds * self.fs):]
+            feats = core.recording_to_features(arr, self.window_seconds, self.overlap_ratio, self.mode, self.nperseg)
+            if len(feats) < min_windows:
+                raise ValueError(f"{core.CLASS_NAMES[label]} 校正資料太短或無效，只得到 {len(feats)} 個窗，"
+                                 f"至少需要 {min_windows} 個 (約 {int(self.window_seconds + 2 * min_windows)} 秒)")
+            X.append(feats)
+            y.append(np.full(len(feats), label))
+        X, y = np.vstack(X), np.concatenate(y)
+        self.personal = make_pipeline(
+            StandardScaler(), LogisticRegression(C=float(self.bundle["personal_C"]), max_iter=1000)
+        ).fit(X, y)
+        return len(y)
+
+    # ---- streaming ---------------------------------------------------------
+    def push(self, samples):
+        """餵入新取樣點；每累積 hop 個點且緩衝已滿，就回傳一筆結果 (list，可能為空)。"""
+        samples = np.asarray(samples, dtype=np.float64).ravel()
+        if samples.size == 0:
+            return []
+        self.buf.extend(samples)
+        self.n_total += samples.size
+        self.since += samples.size
+        if len(self.buf) < self.win or self.since < self.hop:
+            return []
+        self.since %= self.hop
+        return [self._predict()]
+
+    def _predict(self):
+        t = self.n_total / self.fs
+        clean = core.preprocess_window(np.fromiter(self.buf, dtype=np.float64, count=self.win))
+        if clean is None:    # 訊號中斷 / 全平 / 含 NaN
+            return dict(t=t, valid=False, p_raw=None, p_focus=self.p_smooth, state=self.state)
+        feat = core.window_features(clean, self.mode, self.nperseg)[None, :]
+        p = float(self.pipe.predict_proba(feat)[0, 1])
+        if self.personal is not None:
+            w = float(self.bundle["blend_pop_weight"])
+            p = w * p + (1 - w) * float(self.personal.predict_proba(feat)[0, 1])
+        self.p_smooth = p if self.p_smooth is None else self.ema * p + (1 - self.ema) * self.p_smooth
+        if self.state is None:
+            self.state = "Focus" if self.p_smooth >= 0.5 else "Relax"
+        elif self.p_smooth >= self.hi:
+            self.state = "Focus"
+        elif self.p_smooth <= self.lo:
+            self.state = "Relax"
+        return dict(t=t, valid=True, p_raw=p, p_focus=self.p_smooth, state=self.state)
+
+
+# ====================================================================== sources
+class ReplaySource:
+    """把 txt 檔當成即時串流播放。speed=1 為即時速度，speed=0 為不等待 (最快)。"""
+
+    def __init__(self, path, fs=core.FS, speed=1.0, chunk_seconds=0.1):
+        self.data = np.atleast_1d(np.loadtxt(path))
+        self.fs, self.speed = fs, speed
+        self.n = max(1, int(chunk_seconds * fs))
+        self.i = 0
+        self.t0 = None
+
+    def start(self):
+        self.t0 = time.time()
+
+    def read(self):
+        if self.i >= len(self.data):
+            return None
+        chunk = self.data[self.i:self.i + self.n]
+        self.i += len(chunk)
+        if self.speed > 0:
+            delay = self.t0 + (self.i / self.fs) / self.speed - time.time()
+            if delay > 0:
+                time.sleep(delay)
+        return chunk
+
+    def stop(self):
+        pass
+
+
+class QueueSource:
+    """由別的執行緒 / callback 用 feed() 塞資料，主迴圈用 read() 取走。"""
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.closed = False
+        self.error = None
+        self.n_fed = 0
+        self.t_first = None
+
+    def feed(self, value):
+        if self.t_first is None:
+            self.t_first = time.time()
+        self.n_fed += 1
+        self.q.put(float(value))
+
+    def measured_rate(self):
+        """實際收到的取樣率 (點/秒)；資料不足時回傳 None。"""
+        if self.t_first is None or time.time() - self.t_first < 5:
+            return None
+        return self.n_fed / (time.time() - self.t_first)
+
+    def clear(self):
+        while not self.q.empty():
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+
+    def read(self):
+        items = []
+        while True:
+            try:
+                items.append(self.q.get_nowait())
+            except queue.Empty:
+                break
+        if not items and self.closed:
+            return None
+        return np.asarray(items, dtype=np.float64)
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.closed = True
+
+
+class StdinSource(QueueSource):
+    """每行一個數值 (原始 EEG)。"""
+
+    def start(self):
+        def worker():
+            for line in sys.stdin:
+                try:
+                    self.feed(float(line.strip()))
+                except ValueError:
+                    pass
+            self.closed = True
+        threading.Thread(target=worker, daemon=True).start()
+
+
+class BrainLinkSource(QueueSource):
+    """
+    BrainLink Lite / Pro (藍牙序列埠) + BrainLinkParser-Python (Macrotellect)。
+    依官方 README 的介面實作：
+        parser = BrainLinkParser(eeg_cb, eeg_extend_cb, gyro_cb, rr_cb, raw_cb)
+        parser.parse(bytes)         # raw_cb(int) 每個原始取樣點呼叫一次
+    使用前提：
+      * BrainLinkParser.pyd (Windows) 或 .so (macOS) 放在同一個資料夾，且要用 Python 3.11 執行
+        (官方 .pyd 連結的是 python311.dll，其他版本無法 import)。
+      * pip install -r requirements-eeg.txt (含 pyserial)
+      * Windows 要選「輸出 (outgoing)」的那個 COM 埠 (README 的 FAQ 有說明)。
+    尚未用實機測試 (我沒有硬體)；接線邏輯用模擬的序列埠 / 解析器驗證過。
+    """
+
+    def __init__(self, port, baud=115200):
+        super().__init__()
+        self.port, self.baud = port, baud
+
+    def _on_raw(self, raw_value):
+        self.feed(raw_value)
+
+    def start(self):
+        import serial                              # pip install pyserial
+        if str(HERE) not in sys.path:              # SDK 檔放在這個資料夾
+            sys.path.insert(0, str(HERE))
+        from BrainLinkParser import BrainLinkParser
+
+        noop = lambda *a: None
+        parser = BrainLinkParser(noop, noop, noop, noop, self._on_raw)
+        ser = serial.Serial(self.port, self.baud, timeout=0.1)
+
+        def worker():
+            try:
+                while not self.closed:
+                    data = ser.read(ser.in_waiting or 1)
+                    if data:
+                        parser.parse(data)
+            except Exception as exc:               # 藍牙斷線等
+                self.error = exc
+            finally:
+                self.closed = True
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+        threading.Thread(target=worker, daemon=True).start()
+
+
+# ====================================================================== helpers
+def record_phase(source, seconds, fs, label):
+    """即時錄一段校正資料並顯示倒數。"""
+    if hasattr(source, "clear"):
+        source.clear()
+    buf, last_print = [], -1
+    need = int(seconds * fs)
+    while sum(len(b) for b in buf) < need:
+        chunk = source.read()
+        if chunk is None:
+            raise RuntimeError("串流在校正過程中結束")
+        if len(chunk):
+            buf.append(chunk)
+        else:
+            time.sleep(0.01)
+        done = int(sum(len(b) for b in buf) / fs)
+        if done != last_print:
+            last_print = done
+            print(f"\r  {label}: {done:3d}/{int(seconds)} 秒", end="", flush=True)
+    print()
+    return np.concatenate(buf)[:need]
+
+
+def bar(p, width=20):
+    n = int(round(p * width))
+    return "█" * n + "░" * (width - n)
+
+
+def main():
+    # 輸出導向檔案 / pipe 時，Windows 用系統編碼 (例如 cp950)，進度條的 █░ 會讓 print 當掉。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default="focus_relax_model.joblib",
+                    help="模型檔；只寫檔名時會在 realtime_focus.py 所在資料夾尋找")
+    ap.add_argument("--source", choices=["replay", "stdin", "brainlink"], default="replay")
+    ap.add_argument("--file", help="replay 用的單欄 txt")
+    ap.add_argument("--speed", type=float, default=1.0, help="replay 播放速度；0 = 不等待")
+    ap.add_argument("--port", help="brainlink 序列埠，例如 COM5 或 /dev/rfcomm0")
+    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--calibrate", type=float, default=0.0, help="即時個人校正：每個狀態錄幾秒 (建議 40；0=不校正)")
+    ap.add_argument("--calib-relax", help="replay 模式的 Relax 校正檔")
+    ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
+    ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")
+    ap.add_argument("--ema", type=float, default=0.5, help="P(Focus) 的指數平滑係數 (1=不平滑)")
+    ap.add_argument("--hi", type=float, default=0.6)
+    ap.add_argument("--lo", type=float, default=0.4)
+    ap.add_argument("--fast", action="store_true",
+                    help="低延遲模式：每 0.5 秒輸出、不平滑、無遲滯 (等同 --hop 0.5 --ema 1 --hi 0.5 --lo 0.5)；"
+                         "狀態可能較容易閃爍")
+    ap.add_argument("--udp", help="把每筆結果以 JSON 送到 host:port，例如 127.0.0.1:9000")
+    args = ap.parse_args()
+    if args.fast:
+        args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.5, 0.5
+
+    bundle = joblib.load(resolve_model(args.model))
+    engine = FocusEngine(bundle, hop_seconds=args.hop, ema=args.ema, hi=args.hi, lo=args.lo)
+    print(f"模型: {bundle['model_name']}  (用 {bundle['n_subjects']} 人訓練, "
+          f"LOSO 準確率 {bundle['loso_mean']:.3f} +/- {bundle['loso_std']:.3f})")
+
+    if args.source == "replay":
+        if not args.file:
+            ap.error("--source replay 需要 --file")
+        source = ReplaySource(args.file, speed=args.speed)
+    elif args.source == "stdin":
+        source = StdinSource()
+    else:
+        if not args.port:
+            ap.error("--source brainlink 需要 --port")
+        source = BrainLinkSource(args.port, args.baud)
+
+    udp = None
+    if args.udp:
+        host, port = args.udp.rsplit(":", 1)
+        udp = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM), (host, int(port)))
+
+    # ---- optional personal calibration
+    started = False
+    if args.calib_relax and args.calib_focus:
+        n = engine.calibrate(np.loadtxt(args.calib_relax), np.loadtxt(args.calib_focus))
+        print(f"已用校正檔訓練個人模型 ({n} 個窗)，與群體模型各占 {bundle['blend_pop_weight']:.0%} 混合")
+    elif args.calibrate > 0:
+        source.start()
+        started = True
+        input("\n【校正 1/2】請放鬆 (閉眼或看空白畫面)，準備好按 Enter 開始 ...")
+        relax = record_phase(source, args.calibrate, engine.fs, "放鬆")
+        input("【校正 2/2】請專注 (例如心算 / Stroop)，準備好按 Enter 開始 ...")
+        focus = record_phase(source, args.calibrate, engine.fs, "專注")
+        n = engine.calibrate(relax, focus)
+        print(f"個人模型完成 ({n} 個窗)\n")
+        if hasattr(source, "clear"):
+            source.clear()
+        engine.reset()
+    if not started:
+        source.start()
+
+    print(f"\n即時判斷開始 (第一筆輸出需累積 {engine.window_seconds:.0f} 秒)；Ctrl-C 結束")
+    rate_checked = False
+    try:
+        while True:
+            chunk = source.read()
+            if chunk is None:
+                if getattr(source, "error", None):
+                    print(f"\n資料來源中斷: {source.error}")
+                break
+            if not rate_checked and hasattr(source, "measured_rate"):
+                rate = source.measured_rate()
+                if rate is not None:
+                    rate_checked = True
+                    if abs(rate - engine.fs) > 0.1 * engine.fs:
+                        print(f"\n警告: 實際取樣率約 {rate:.0f} Hz，與訓練資料的 {engine.fs} Hz 差異過大，"
+                              f"特徵會失真，判斷結果不可信。")
+                    else:
+                        print(f"(實際取樣率約 {rate:.0f} Hz，正常)")
+            if len(chunk) == 0:
+                time.sleep(0.005)
+                continue
+            for r in engine.push(chunk):
+                if r["valid"]:
+                    print(f"[{r['t']:7.1f}s] {r['state']:5s} P(Focus)={r['p_focus']:.2f} |{bar(r['p_focus'])}|")
+                else:
+                    print(f"[{r['t']:7.1f}s] 訊號無效 (中斷 / 平坦 / NaN)，沿用上一筆")
+                if udp:
+                    udp[0].sendto(json.dumps(r).encode(), udp[1])
+    except KeyboardInterrupt:
+        pass
+    finally:
+        source.stop()
+        print("\n結束")
+
+
+if __name__ == "__main__":
+    main()
