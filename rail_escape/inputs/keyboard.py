@@ -98,6 +98,53 @@ class KeyboardBrain:
         pass
 
 
+class StroopOverrideBrain:
+    """A hardware brain source plus the keyboard Stroop state it cannot detect.
+
+    The EEG classifier only reports Relax / Focus. Key 3 forces Stroop; key 1
+    or 2 hands control back to the hardware source. Connection status always
+    comes from the hardware source, so signal loss still pauses the game.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self._keys = _HeldKeys()
+        self.stroop = False
+
+    def handle_event(self, event: pygame.event.Event, *, focus_lost: bool) -> bool:
+        changed = self.inner.handle_event(event, focus_lost=focus_lost)
+        if _key_event(event, BRAIN_KEYS) and self._keys.press(event):
+            stroop = BRAIN_KEYS[event.key] is BrainState.STROOP
+            changed = changed or stroop != self.stroop
+            self.stroop = stroop
+        return changed
+
+    def sample(self, timestamp: float) -> BrainState | None:
+        state = self.inner.sample(timestamp)
+        if state is None:          # no valid hardware data: no input, even during Stroop
+            return None
+        return BrainState.STROOP if self.stroop else state
+
+    def status(self) -> SourceStatus:
+        inner = self.inner.status()
+        hint = "Stroop (1/2 = EEG)" if self.stroop else "3 = Stroop"
+        return SourceStatus(f"{inner.name} · {hint}", keyboard=False, connected=inner.connected)
+
+    def suspend(self):
+        self.inner.suspend()
+
+    def lose_focus(self):
+        self._keys.clear()
+        self.inner.lose_focus()
+
+    def reset(self):
+        self.stroop = False
+        self.inner.reset()
+
+    def close(self):
+        self.inner.close()
+
+
 class KeyboardForce:
     """Hold F / J to apply a configurable mock strength; Q/E and U/O adjust it."""
 

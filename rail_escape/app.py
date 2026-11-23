@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pygame
 
-from .inputs import Action, BrainSource, CombinedInput, ForceSource, InputSourceError, create_force_source
+from .inputs import (
+    Action, BrainSource, CombinedInput, ForceSource, InputSourceError, create_brain_source, create_force_source,
+)
 from .inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
 from .model import GameConfig, GameEvent, GamePhase
 from .simulation import GameSimulation
@@ -142,7 +144,7 @@ _DEMO_KEYS = {
 
 
 def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool,
-        force: ForceSource | None = None) -> int:
+        force: ForceSource | None = None, brain: BrainSource | None = None) -> int:
     from .view import GameView, WINDOW_SIZE
 
     app = None
@@ -157,7 +159,7 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
         pygame.key.stop_text_input()
         pygame.key.set_repeat()
         clock = pygame.time.Clock()
-        app = GameApp(GameSimulation(seed=seed), force=force)
+        app = GameApp(GameSimulation(seed=seed), force=force, brain=brain)
         view = GameView(screen, app.game.track, seed=seed)
         rendered = 0
         while app.running and (frames is None or rendered < frames):
@@ -179,8 +181,10 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
     finally:
         if app is not None:
             app.input.close()
-        elif force is not None:
-            force.close()
+        else:
+            for source in (force, brain):
+                if source is not None:
+                    source.close()
         pygame.quit()
 
 
@@ -193,20 +197,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--demo", action="store_true", help="run a scripted keyboard preview")
     parser.add_argument("--emg", default="keyboard", metavar="SOURCE",
                         help="hand strength source: keyboard (default) or a serial port such as COM5")
+    parser.add_argument("--eeg", default="keyboard", metavar="SOURCE",
+                        help="brain state source: keyboard (default), or udp / udp:PORT to receive "
+                             "realtime_focus.py --udp 127.0.0.1:PORT (default port 9000)")
     args = parser.parse_args(argv)
     if args.frames is not None and args.frames < 1:
         parser.error("--frames must be positive")
     if args.headless and args.frames is None:
         parser.error("--headless requires --frames")
-    if args.demo and args.emg.lower() != "keyboard":
-        parser.error("--demo uses scripted keyboard input; omit --emg")
+    if args.demo and (args.emg.lower() != "keyboard" or args.eeg.lower() != "keyboard"):
+        parser.error("--demo uses scripted keyboard input; omit --emg and --eeg")
+    brain = None
     try:
+        brain = create_brain_source(args.eeg)
         # Create hardware sources before the window: calibration may use the terminal.
         force = create_force_source(args.emg, rest_threshold=GameConfig().force_off)
     except InputSourceError as exc:
+        if brain is not None:
+            brain.close()
         parser.error(str(exc))
     rendered = run(seed=args.seed, headless=args.headless, frames=args.frames,
-                   screenshot=args.screenshot, demo=args.demo, force=force)
+                   screenshot=args.screenshot, demo=args.demo, force=force, brain=brain)
     if args.frames is not None:
         print(f"Rendered {rendered} frames.")
     return 0

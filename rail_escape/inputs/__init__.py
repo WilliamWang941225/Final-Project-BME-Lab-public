@@ -12,9 +12,9 @@ from .base import (
     SourceStatus,
 )
 from .combined import CombinedInput
-from .factory import create_force_source
+from .factory import create_brain_source, create_force_source
 
 __all__ = [
     "Action", "BrainSource", "CombinedInput", "ForceSource", "ForceStatus", "InputSource", "InputSourceError",
-    "InputStatus", "SignalSourceBase", "SourceStatus", "create_force_source",
+    "InputStatus", "SignalSourceBase", "SourceStatus", "create_brain_source", "create_force_source",
 ]
