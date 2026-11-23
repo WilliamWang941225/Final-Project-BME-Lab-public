@@ -1,0 +1,75 @@
+"""Serial EMG strength source: Arduino RMS -> calibrated 0-1 level per hand.
+
+Wraps ``rail_escape.signal_input.emg_game_input_dual.EMGReader`` (needs numpy
+and pyserial: ``pip install -r requirements-hardware.txt``). Only the
+normalized ``level`` is reported; the reader's own ``active`` flag is ignored
+because press/release thresholds belong to ``GameConfig``.
+
+This module must not import pygame.
+"""
+
+import time
+
+from ..signal_input.emg_game_input_dual import STALE_AFTER, EMGReader
+from .base import ForceStatus, InputSourceError, SignalSourceBase, SourceStatus
+
+FIRST_DATA_TIMEOUT = 3.0   # seconds to wait for the first line after opening the port
+
+
+def _clamp(value: float) -> float:
+    return min(max(float(value), 0.0), 1.0)
+
+
+class EMGSerialForce(SignalSourceBase):
+    """Left/right hand strength from the dual-channel EMG Arduino.
+
+    Opening the port waits for the Arduino to reboot, then runs the 4-step
+    calibration in the terminal, so create it before the game window opens.
+    """
+
+    def __init__(self, port: str, *, rest_threshold: float, stale_after: float = STALE_AFTER,
+                 reader=None, first_data_timeout: float = FIRST_DATA_TIMEOUT):
+        """``reader`` replaces the serial reader (tests); it is then not calibrated."""
+        self.port = port
+        self.rest_threshold = rest_threshold
+        own_reader = reader is None
+        if own_reader:
+            reader = EMGReader(port)
+        reader.stale_after = stale_after
+        self.reader = reader
+        if not self._wait_for_data(first_data_timeout):
+            reader.close()
+            raise InputSourceError(
+                f"{port} 沒有送出 EMG 資料：請確認這是 Arduino 的序列埠，且已燒錄 emg_to_pc_dual.ino")
+        if own_reader:
+            reader.calibrate()
+
+    def _wait_for_data(self, timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while not self.reader.connected:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.02)
+        return True
+
+    @property
+    def connected(self) -> bool:
+        return self.reader.connected
+
+    def _levels(self) -> tuple[float, float]:
+        return _clamp(self.reader.left.level), _clamp(self.reader.right.level)
+
+    def sample(self, timestamp: float) -> tuple[float, float] | None:
+        # Levels freeze at their last value when the cable is pulled; never report them as live.
+        if not self.reader.connected:
+            return None
+        return self._levels()
+
+    def status(self) -> ForceStatus:
+        connected = self.reader.connected
+        left, right = self._levels() if connected else (0.0, 0.0)
+        source = SourceStatus(f"EMG {self.port}", keyboard=False, connected=connected)
+        return ForceStatus(source, left, right, max(left, right) >= self.rest_threshold)
+
+    def close(self) -> None:
+        self.reader.close()

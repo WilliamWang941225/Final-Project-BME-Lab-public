@@ -1,7 +1,7 @@
 """Input-source seam: hardware-style sources drive the same core as the keyboard."""
 
-import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -154,24 +154,25 @@ def test_close_releases_sources():
     assert emg.closed
 
 
-def test_factory_creates_keyboard_and_reports_missing_emg_receiver():
+# Works with or without pyserial: either the package is missing or the port cannot be opened.
+UNAVAILABLE_PORT = "COM_DOES_NOT_EXIST"
+UNAVAILABLE_EMG = f"{UNAVAILABLE_PORT}|requirements-hardware"
+
+
+def test_factory_creates_keyboard_and_reports_unavailable_emg_port():
     assert isinstance(create_force_source("keyboard", rest_threshold=0.1), KeyboardForce)
-    if importlib.util.find_spec("rail_escape.inputs.emg_serial") is not None:
-        pytest.skip("EMG receiver is merged; its own tests cover creation")
-    with pytest.raises(InputSourceError, match="emg_serial"):
-        create_force_source("COM5", rest_threshold=0.1)
+    with pytest.raises(InputSourceError, match=UNAVAILABLE_EMG):
+        create_force_source(UNAVAILABLE_PORT, rest_threshold=0.1)
 
 
 def test_cli_rejects_unavailable_emg_source_before_opening_a_window():
-    if importlib.util.find_spec("rail_escape.inputs.emg_serial") is not None:
-        pytest.skip("EMG receiver is merged")
     project = Path(__file__).resolve().parents[1]
     # The child prints Chinese; without UTF-8 mode a Windows pipe uses the locale code page (e.g. cp950).
-    result = subprocess.run([sys.executable, "-B", str(project / "run_game.py"), "--emg", "COM5"],
+    result = subprocess.run([sys.executable, "-B", str(project / "run_game.py"), "--emg", UNAVAILABLE_PORT],
                             capture_output=True, timeout=20, text=True, encoding="utf-8",
                             env={**os.environ, "PYTHONUTF8": "1"})
     assert result.returncode == 2
-    assert "emg_serial" in result.stderr
+    assert re.search(UNAVAILABLE_EMG, result.stderr), result.stderr
 
 
 def test_input_contracts_do_not_import_pygame():
