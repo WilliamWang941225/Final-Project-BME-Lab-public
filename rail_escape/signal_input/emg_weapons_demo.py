@@ -2,7 +2,7 @@
 emg_weapons_demo.py —— 雙手 EMG 蓄力武器測試畫面（pygame）
 藍色幽靈 = 左手鈴鐺 [F]，琥珀色幽靈 = 右手提燈 [J]
 
-安裝：   pip install pygame pyserial numpy
+安裝：   pip install pyserial==3.5   (pygame-ce、numpy 已在 requirements.txt；不要另裝 pygame)
 真實 EMG： python emg_weapons_demo.py --port COM5
 鍵盤模擬： python emg_weapons_demo.py --sim
           按住 F = 左手用力，按住 J = 右手用力；數字鍵 1~5 設定模擬力量 20%~100%

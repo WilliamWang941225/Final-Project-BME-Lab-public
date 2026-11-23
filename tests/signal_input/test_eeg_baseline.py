@@ -3,19 +3,23 @@ EEG 部分的基準測試：給定一段固定的合成訊號，目前會算出�
 之後整合 / 重構時，這些數值就是比較基準；如果刻意改了特徵或模型，要連同這裡的數字一起更新並說明原因。
 
 執行 (在 repo 根目錄):  python -m pytest tests/signal_input -q
-或不裝 pytest:          python tests/signal_input/test_eeg_baseline.py
+需要 EEG 套件 (pip install -r requirements-eeg.txt)；沒裝時整個檔案會被略過 (skipped)，不會中斷其他測試。
 """
 import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
+
+pytest.importorskip("scipy")
+pytest.importorskip("sklearn")
+joblib = pytest.importorskip("joblib")
 
 SRC = Path(__file__).resolve().parents[2] / "rail_escape" / "signal_input"
 sys.path.insert(0, str(SRC))
 
 import bci_core as core                      # noqa: E402
 from realtime_focus import FocusEngine       # noqa: E402
-import joblib                                # noqa: E402
 
 
 def synthetic_signal():
@@ -53,10 +57,3 @@ def test_flat_signal_is_invalid():
     engine = FocusEngine(bundle, hop_seconds=1.0)
     results = engine.push(np.zeros(512 * 4))
     assert results and not results[-1]["valid"]
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("PASS", name)

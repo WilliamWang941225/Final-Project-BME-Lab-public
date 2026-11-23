@@ -15,20 +15,24 @@
 | `focus_relax_model.joblib` | 5 秒窗模型（較準） |
 | `focus_relax_model_3s.joblib` | 3 秒窗模型（反應較快） |
 | `results_focus_relax_5s.txt`、`results_focus_relax_3s.txt` | 兩個模型的評估結果 |
-| `requirements_eeg.txt` | 需要的 Python 套件 |
+| `../../requirements-eeg.txt` | 需要的 Python 套件（版本已固定） |
 | `../../tests/signal_input/test_eeg_baseline.py` | 基準測試（固定合成訊號 → 固定輸出） |
 
 ## 2. 安裝
 
+在 repo 根目錄、專案的虛擬環境中：
+
 ```
-pip install -r requirements_eeg.txt
+pip install -r requirements-eeg.txt
 ```
+
+遊戲使用的是 `pygame-ce`（已在 `requirements.txt`）；**不要另外 `pip install pygame`**，兩者會裝進同一個 `pygame` 資料夾而互相覆蓋。
 
 連接真實 BrainLink 還需要官方 SDK：從 GitHub 的 `Macrotellect/BrainLinkParser-Python` 下載
 `BrainLinkParser.pyd`（Windows）或 `BrainLinkParser.so`（macOS），**放在和 `realtime_focus.py` 同一個資料夾**。
 官方 README 寫的 Python 版本是 3.11，版本不符會 import 失敗。SDK 檔不要提交到 Git（已在 `.gitignore`）。
 
-模型檔是用 scikit-learn 存的，換了版本可能載入失敗；遇到時用第 6 節重新訓練即可。
+模型檔是用 scikit-learn 1.9.1 存的（`requirements-eeg.txt` 已固定這個版本），換了版本可能載入失敗；遇到時用第 6 節重新訓練即可。
 
 ## 3. 找到你電腦的序列埠（每台電腦不同）
 
@@ -229,10 +233,10 @@ python train_focus_relax.py --dataset <資料夾> --window-seconds 3 --overlap 0
 在 repo 根目錄：
 
 ```
-python tests/signal_input/test_eeg_baseline.py        # 或：python -m pytest tests/signal_input -q
+python -m pytest tests/signal_input -q
 ```
 
-用一段固定的合成訊號，檢查特徵值、引擎輸出筆數與 P(Focus)，以及平坦訊號會被標為無效。若刻意改了特徵或模型，請連同測試裡的數字一起更新並說明原因。
+沒裝 EEG 套件時，`test_eeg_baseline.py` 會顯示 skipped，不會影響其他測試。用一段固定的合成訊號，檢查特徵值、引擎輸出筆數與 P(Focus)，以及平坦訊號會被標為無效。若刻意改了特徵或模型，請連同測試裡的數字一起更新並說明原因。
 
 ## 9. 限制（請在報告 / 展示中如實說明）
 
@@ -246,7 +250,7 @@ python tests/signal_input/test_eeg_baseline.py        # 或：python -m pytest t
 
 | 狀況 | 處理 |
 |---|---|
-| `No module named 'joblib'`（或 sklearn、serial） | `pip install -r requirements_eeg.txt`；用 uv 的話在專案環境執行 `uv pip install ...` 與 `uv run` |
+| `No module named 'joblib'`（或 sklearn、serial） | 在 repo 根目錄執行 `pip install -r requirements-eeg.txt`；用 uv 的話在專案環境執行 `uv pip install -r requirements-eeg.txt` 與 `uv run` |
 | `No module named 'BrainLinkParser'` | SDK 檔不在同一個資料夾，或 Python 版本不是 3.11 |
 | 找不到 / 連不上序列埠 | 照第 3 節重新確認埠號；Windows 要選「輸出」的那個 COM 埠；重新配對後埠號可能改變 |
 | 警告實際取樣率偏離 512 Hz | 判斷不可信；檢查藍牙連線與是否選對 COM 埠 |

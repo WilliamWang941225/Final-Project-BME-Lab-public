@@ -7,6 +7,10 @@ __pycache__/
 *.egg-info/
 artifacts/
 .work/
-__pycache__/
-*.pyc
 
+# BrainLink SDK binaries (download per machine; see rail_escape/signal_input/README_eeg.md)
+*.pyd
+*.so
+
+# EEG training data: recordings of real people, never commit
+bci_dataset*/
