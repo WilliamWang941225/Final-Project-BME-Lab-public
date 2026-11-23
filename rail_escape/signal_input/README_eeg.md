@@ -151,7 +151,11 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 兩個程式分開跑、在同一台電腦上，用 UDP 傳遞：
 
 1. 終端機 A：執行第 4 節的指令（含 `--udp 127.0.0.1:9000`），完成校正，看到「即時判斷開始」。
-2. 終端機 B：執行遊戲（範例：`python rail_escape/signal_input/pygame_eeg_demo.py`）。
+2. 終端機 B：執行遊戲 `.\.venv\Scripts\python.exe run_game.py --eeg udp`（埠不是 9000 時用 `--eeg udp:<埠>`），
+   或最小範例 `python rail_escape/signal_input/pygame_eeg_demo.py`。
+
+遊戲端由 `rail_escape/inputs/eeg_udp.py` 接收：`Focus`／`Relax` 對應遊戲的 FOCUS／RELAX；分類器分不出 Stroop，
+所以按 `3` 強制 Stroop、按 `1`／`2` 交回腦波。超過 2 秒沒收到資料或 `valid` 為 False 時，遊戲以「訊號中斷」暫停。
 
 ### `brain_receiver.py`
 
