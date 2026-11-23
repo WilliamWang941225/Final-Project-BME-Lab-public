@@ -65,6 +65,9 @@ def main():
         s = emg.state()
 
         screen.fill((18, 18, 30))
+        if not s["connected"]:
+            warn = big.render("EMG 訊號中斷：檢查 USB 線與 Arduino", True, (255, 110, 110))
+            screen.blit(warn, (450 - warn.get_width() // 2, 40))
         for name, x, col, title, key, live_key in ghosts:
             w = s[name]
             ready = w["state"] == READY

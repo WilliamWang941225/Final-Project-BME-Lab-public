@@ -28,7 +28,7 @@
 
     python rail_escape/signal_input/emg_game_input_dual.py --port COM5
 
-`--port` 為 Arduino 序列埠（Windows 如 `COM5`，Mac/Linux 如 `/dev/ttyACM0`）；省略則自動選第一個。
+`--port` 為 Arduino 序列埠（Windows 如 `COM5`，Mac/Linux 如 `/dev/ttyACM0`）。電腦只有一個序列埠時可省略；有多個時（例如也配對了 BrainLink 藍牙）會列出全部並要求指定，避免連錯裝置。
 執行後依終端機提示完成 **4 段校準**（每段 3 s，按 Enter 開始）：
 
 1. 左手完全放鬆（右手維持實際遊玩的姿勢）
@@ -46,7 +46,11 @@
     emg.calibrate()
     emg.left.level, emg.left.active      # 左手：力度 0~1 / 是否用力
     emg.right.level, emg.right.active    # 右手：力度 0~1 / 是否用力
+    emg.connected                        # False = 超過 0.25 s 沒收到資料（USB 被拔掉等）
     emg.close()
+
+斷線時 `level` 會停在最後的值，所以使用前一定要先看 `connected`。USB 重新接上後會自動重開序列埠
+（每 0.2 s 試一次）；Arduino 重開機後約 1 s 完成直流校準，資料就會恢復。
 
 遊戲端一般不需直接使用它，改用 `emg_bridge.py` 的 `EMGWeaponInput`（內部會自動建立 `EMGReader` 並校準）。
 

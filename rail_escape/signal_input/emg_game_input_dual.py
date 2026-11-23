@@ -9,6 +9,7 @@ emg_game_input_dual.py —— 讀取雙通道 EMG（Arduino）、4 段校準、�
     emg = EMGReader("COM5"); emg.calibrate()
     emg.left.level, emg.left.active      # 左手 0~1 / 是否用力
     emg.right.level, emg.right.active    # 右手 0~1 / 是否用力
+    emg.connected                        # False = 超過 0.25 秒沒收到資料 (斷線時 level 會停在最後的值)
 """
 import argparse
 import threading
@@ -42,32 +43,79 @@ class Channel:
             self.active = False
 
 
+STALE_AFTER = 0.25   # 秒；Arduino 每 20 ms 送一行，超過這麼久沒收到就視為斷線
+RETRY_WAIT = 0.2     # 秒；序列埠出錯 (例如 USB 被拔掉) 後，隔多久重新開一次
+
+
+def pick_port():
+    """沒指定 --port 時：只有一個序列埠就用它；有多個就請使用者指定 (可能接著 BrainLink 的藍牙埠)。"""
+    ports = [p.device for p in serial.tools.list_ports.comports()]
+    if not ports:
+        raise RuntimeError("找不到序列埠，請確認 Arduino 已接上")
+    if len(ports) > 1:
+        raise RuntimeError(f"找到多個序列埠（{', '.join(ports)}），請用 --port 指定 Arduino 的那一個")
+    return ports[0]
+
+
 class EMGReader:
-    def __init__(self, port=None, baud=115200, smooth=0.3, on_th=0.30, off_th=0.15):
-        if port is None:
-            ports = list(serial.tools.list_ports.comports())
-            if not ports:
-                raise RuntimeError("找不到序列埠，請確認 Arduino 已接上")
-            port = ports[0].device
-        self.ser = serial.Serial(port, baud, timeout=1)
-        time.sleep(2.5)                      # 等 Arduino 重啟 + 自我校準 DC
-        self.ser.reset_input_buffer()
+    def __init__(self, port=None, baud=115200, smooth=0.3, on_th=0.30, off_th=0.15, *, ser=None):
+        """ser：已開啟的序列埠物件 (測試用)；給了就不再開埠、也不等 Arduino 重啟。"""
+        if ser is None:
+            port = port or pick_port()
+            ser = serial.Serial(port, baud, timeout=1)
+            time.sleep(2.5)                  # 等 Arduino 重啟 + 自我校準 DC
+            ser.reset_input_buffer()
+        self.port = port
+        self.ser = ser
+        self.stale_after = STALE_AFTER
 
         self.left = Channel("左手", smooth, on_th, off_th)
         self.right = Channel("右手", smooth, on_th, off_th)
+        self.t_last = None                   # 最後一次收到有效資料的時間 (time.monotonic())
+        self.error = None                    # 最近一次序列埠錯誤；收到資料後清除
         self._running = True
-        threading.Thread(target=self._loop, daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    @property
+    def age(self):
+        """距離上一筆有效資料幾秒；從未收到則為 None。"""
+        return None if self.t_last is None else time.monotonic() - self.t_last
+
+    @property
+    def connected(self):
+        """最近 stale_after 秒內有收到資料。斷線時 level 會停在最後的值，使用前請先檢查這個。"""
+        age = self.age
+        return age is not None and age <= self.stale_after
 
     def _loop(self):
         while self._running:
             try:
-                line = self.ser.readline().decode(errors="ignore").strip()
-                l, r = line.split(",")
-                l, r = float(l), float(r)
-            except (ValueError, serial.SerialException):
+                raw = self.ser.readline()
+            except serial.SerialException as exc:   # USB 被拔掉 / 埠被關閉
+                self.error = exc
+                self._reopen()
                 continue
+            try:
+                l, r = raw.decode(errors="ignore").strip().split(",")
+                l, r = float(l), float(r)
+            except ValueError:                   # 不完整的一行、逾時回傳空字串
+                continue
+            self.t_last = time.monotonic()
+            self.error = None
             self.left.update(l)
             self.right.update(r)
+
+    def _reopen(self):
+        """等一下再重開序列埠；Arduino 重新接上後就能恢復，不會空轉吃滿 CPU。"""
+        time.sleep(RETRY_WAIT)
+        if not self._running:
+            return
+        try:
+            self.ser.close()
+            self.ser.open()
+        except (serial.SerialException, OSError) as exc:
+            self.error = exc
 
     def _collect(self, seconds):
         L, R = [], []
@@ -109,19 +157,23 @@ class EMGReader:
     def close(self):
         self._running = False
         self.ser.close()
+        self._thread.join(timeout=2)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", default=None)
+    ap.add_argument("--port", default=None, help="Arduino 序列埠；電腦只有一個序列埠時可省略")
     args = ap.parse_args()
     emg = EMGReader(args.port)
     emg.calibrate()
     try:
         while True:
-            bl, br = "#" * int(emg.left.level * 20), "#" * int(emg.right.level * 20)
-            print(f"\r左 {bl:<20} {emg.left.level:4.2f} | 右 {br:<20} {emg.right.level:4.2f}",
-                  end="", flush=True)
+            if emg.connected:
+                bl, br = "#" * int(emg.left.level * 20), "#" * int(emg.right.level * 20)
+                line = f"左 {bl:<20} {emg.left.level:4.2f} | 右 {br:<20} {emg.right.level:4.2f}"
+            else:
+                line = f"{'訊號中斷，檢查 USB 線與 Arduino…':<56}"
+            print(f"\r{line}", end="", flush=True)
             time.sleep(0.02)
     except KeyboardInterrupt:
         pass

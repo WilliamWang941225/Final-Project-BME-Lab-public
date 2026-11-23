@@ -82,7 +82,13 @@ class EMGWeaponInput:
                 return {"state": w.state, "progress": round(w.progress, 3),
                         "force": round(w.force, 3), "range": round(w.attack_range(), 1)}
             return {"bell": snap(self.ws.bell), "lantern": snap(self.ws.lantern),
-                    "live": {"left": round(self._live[0], 3), "right": round(self._live[1], 3)}}
+                    "live": {"left": round(self._live[0], 3), "right": round(self._live[1], 3)},
+                    "connected": self.connected}
+
+    @property
+    def connected(self):
+        """模擬模式永遠為 True；真實 EMG 超過 0.25 秒沒收到資料就是 False。"""
+        return self.sim or (self._emg is not None and self._emg.connected)
 
     def feed_keyboard(self, keys):
         """模擬模式：F = 左手（鈴鐺）、J = 右手（提燈）；keys 為 pygame.key.get_pressed()"""
@@ -98,6 +104,14 @@ class EMGWeaponInput:
             dt, last = now - last, now
             if self.sim:
                 ll, la, rl, ra = self._inj
+            elif not self._emg.connected:
+                # 斷線時 level 停在最後的值：取消蓄力 (不是「放開」，否則蓄滿的武器會出招)
+                with self._lock:
+                    self._live = (0.0, 0.0)
+                    self.ws.bell.reset()
+                    self.ws.lantern.reset()
+                time.sleep(1.0 / self.rate)
+                continue
             else:
                 ll, la = self._emg.left.level, self._emg.left.active
                 rl, ra = self._emg.right.level, self._emg.right.active
