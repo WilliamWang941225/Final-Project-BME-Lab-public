@@ -12,11 +12,12 @@ from .inputs import (
     Action, BrainSource, CombinedInput, ForceSource, InputSourceError, create_brain_source, create_force_source,
 )
 from .inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
-from .model import GameConfig, GameEvent, GamePhase
+from .model import GameConfig, GameEvent, GamePhase, UtilityWeapon
 from .simulation import GameSimulation
 
 
 STEP = 1 / 60
+UTILITY_KEYS = {pygame.K_d: UtilityWeapon.BOOST, pygame.K_k: UtilityWeapon.SHIELD}
 
 
 class GameApp:
@@ -88,6 +89,11 @@ class GameApp:
                 self.input.lose_focus()
             elif event.type == pygame.WINDOWFOCUSGAINED:
                 self.input.gain_focus()
+
+            if event.type in (pygame.KEYDOWN, pygame.KEYUP) and event.key in UTILITY_KEYS:
+                if self.input.focused and not (stalled or focus_lost or getattr(event, "repeat", False)):
+                    self.game.set_utility_pressed(UTILITY_KEYS[event.key], event.type == pygame.KEYDOWN)
+                continue
 
             action = self.input.handle(event, focus_lost=focus_lost)
             if action is Action.SAMPLE:

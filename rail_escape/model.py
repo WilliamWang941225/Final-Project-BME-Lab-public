@@ -20,6 +20,11 @@ class GamePhase(str, Enum):
     LOST = "lost"
 
 
+class UtilityWeapon(str, Enum):
+    BOOST = "boost"
+    SHIELD = "shield"
+
+
 class Hand(str, Enum):
     LEFT = "left"
     RIGHT = "right"
@@ -60,7 +65,7 @@ class WeaponDefinition:
     tag: str
     charge_time: float
     cooldown: float
-    recoil: float
+    recoil: float  # Attack slowdown duration in seconds.
     pattern: AttackStrategy
 
     def __post_init__(self):
@@ -76,9 +81,32 @@ class WeaponDefinition:
             raise ValueError("An attack pattern needs a finite, positive maximum reach")
 
 
+@dataclass(frozen=True, slots=True)
+class UtilityWeaponDefinition:
+    charge_time: float
+    cooldown: float
+    min_charge: float
+    max_strength: float
+    max_duration: float
+    charge_speed_multiplier: float = 0.8
+
+
+UTILITY_WEAPONS = {
+    UtilityWeapon.BOOST: UtilityWeaponDefinition(1.0, 0.4, 0.15, 2.2, 1.4),
+    UtilityWeapon.SHIELD: UtilityWeaponDefinition(
+        charge_time=1.5,
+        cooldown=1.5,
+        min_charge=0.15,
+        max_strength=1.2,
+        max_duration=2.5,
+        charge_speed_multiplier=0.7,
+    ),
+}
+
+
 DEMO_TRACK = Track(((0, 0), (22, 0), (34, 8), (56, 8), (68, 20), (88, 20), (110, 35)))
-BELL = WeaponDefinition("Bell", "bell", 0.8, 0.6, 0.9, AttackPattern(AttackShape.CIRCLE, 1.0, 4.2))
-LANTERN = WeaponDefinition("Lantern", "lantern", 1.2, 0.8, 1.2,
+BELL = WeaponDefinition("Bell", "bell", 0.8/3, 0.6, 0.9/3, AttackPattern(AttackShape.CIRCLE, 1.0, 4.2))
+LANTERN = WeaponDefinition("Lantern", "lantern", 1.2/3, 0.8, 1.2/3,
                            AttackPattern(AttackShape.CONE, 1.5, 6.0, 90, 0.5))
 
 
@@ -87,17 +115,17 @@ class GameConfig:
     track: Track = DEMO_TRACK
     cart_initial_s: float = 10.0
     monster_initial_s: float = 0.0
-    v_relax: float = 2.8
-    v_focus: float = 2.2
-    v_stroop: float = 1.4
+    v_relax: float = 3.5    #2.8
+    v_focus: float = 3.2    #2.2
+    v_stroop: float = 2.38   #1.4
     cart_accel: float = 3.0
-    monster_speed: float = 2.0
+    monster_speed: float = 3
     catch_distance: float = 0.9
     cart_radius: float = 0.35
-    ghost_speed: float = 1.25
+    ghost_speed: float = 1.7
     ghost_radius: float = 0.3
-    spawn_interval: float | None = 3.6
-    max_ghosts: int = 4
+    spawn_interval: float | None = 1.8  #3.6
+    max_ghosts: int = 10 #4
     spawn_attempts: int = 40
     spawn_track_distance: float = 1.6
     spawn_lateral_max: float = 3.4
@@ -113,6 +141,7 @@ class GameConfig:
     max_sample_gap: float = 0.25
     left_weapon: WeaponDefinition = BELL
     right_weapon: WeaponDefinition = LANTERN
+    cross_color_attacks: bool = True
 
     def __post_init__(self):
         positions = (self.monster_initial_s, self.cart_initial_s)
@@ -161,8 +190,11 @@ class Ghost:
     tag: str
     pos: Position
     hit_radius: float = 0.3
+    speed: float | None = None
 
     def __post_init__(self):
+        if self.speed is not None and (not finite_number(self.speed) or self.speed < 0):
+            raise ValueError("Ghost speed must be finite and nonnegative")
         pos = tuple(self.pos)
         if len(pos) != 2 or not all(map(finite_number, pos)):
             raise ValueError("Ghost position must be a pair of finite coordinates")
@@ -211,6 +243,13 @@ class GameSnapshot:
     slow_remaining: float
     elapsed: float
     stats: GameStats
+    fog: float = 0.0
+    high_fog_loadout: bool = False
+    boost_charge: float = 0.0
+    shield_charge: float = 0.0
+    boost_remaining: float = 0.0
+    shield_remaining: float = 0.0
+    last_possession_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

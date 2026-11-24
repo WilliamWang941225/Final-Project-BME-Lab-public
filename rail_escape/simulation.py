@@ -14,10 +14,27 @@ from .model import (
     Ghost,
     Hand,
     InputFrame,
+    UTILITY_WEAPONS,
+    UtilityWeapon,
+    WeaponPhase,
     WeaponSnapshot,
     finite_number,
 )
-from .weapons import Weapon
+from .weapons import ChargeAbility
+
+
+INITIAL_FOG = 0.0
+POSSESSION_FOG_GAIN = 0.1
+POSSESSION_FOG_DURATION = 3
+FOG_RATE = {BrainState.RELAX: -0.30, BrainState.FOCUS: 0.18, BrainState.STROOP: 0.0}
+
+
+HIGH_FOG_LOADOUT_THRESHOLD = 0.60
+LOW_FOG_LOADOUT_THRESHOLD = 0.45
+CHARGING_PHASES = (WeaponPhase.CHARGING, WeaponPhase.READY)
+
+
+ATTACK_SLOW_DELAY = 0.15
 
 
 class GameSimulation:
@@ -40,15 +57,24 @@ class GameSimulation:
         self._monster_s = self.config.monster_initial_s
         self._speed = self.config.v_focus
         self._elapsed = 0.0
+        self._last_possession_s: float | None = None
+        self._fog = INITIAL_FOG
+        self._high_fog_loadout = self._fog >= HIGH_FOG_LOADOUT_THRESHOLD
         self._slow_remaining = 0.0
+        self._attack_slow_remaining = 0.0
+        self._pending_attack_slows: list[tuple[float, float]] = []
+        self._utility = {kind: ChargeAbility(definition, self.config) for kind, definition in UTILITY_WEAPONS.items()}
+        self._boost_until = self._shield_until = 0.0
+        self._boost_speed = self._shield_radius = 0.0
         self._ghosts: dict[int, Ghost] = {}
         self._next_ghost_id = 1
         self._next_spawn = self.config.spawn_interval
         self._rng = Random(self.seed)
+        self._ghost_speed_rng = Random(f"ghost-speed:{self.seed}")
         self._stats = GameStats()
         self._hands = {
-            Hand.LEFT: Weapon(self.config.left_weapon, self.config),
-            Hand.RIGHT: Weapon(self.config.right_weapon, self.config),
+            Hand.LEFT: ChargeAbility(self.config.left_weapon, self.config),
+            Hand.RIGHT: ChargeAbility(self.config.right_weapon, self.config),
         }
 
     def start(self) -> bool:
@@ -67,12 +93,16 @@ class GameSimulation:
         self._phase = GamePhase.RUNNING
         self._hands[Hand.LEFT].accept_neutral(self._last_input.left_strength)
         self._hands[Hand.RIGHT].accept_neutral(self._last_input.right_strength)
+        for weapon in self._utility.values():
+            weapon.accept_neutral(0.0)
         return True
 
     def pause(self) -> bool:
         if self._phase is not GamePhase.RUNNING:
             return False
         self._phase = GamePhase.PAUSED
+        for weapon in self._utility.values():
+            weapon.interrupt(discard_attack=True)
         self._neutral_since_suspend = False
         for weapon in self._hands.values():
             weapon.interrupt(discard_attack=True)
@@ -98,8 +128,9 @@ class GameSimulation:
             return True
 
         gapped = previous is not None and timestamp > previous.timestamp_s + self.config.max_sample_gap
-        for weapon, strength in zip(self._hands.values(), strengths):
-            if gapped:
+        for (hand, weapon), strength in zip(self._hands.items(), strengths):
+            selected = (hand is Hand.RIGHT) == self._high_fog_loadout
+            if gapped or (not selected and weapon.phase not in CHARGING_PHASES):
                 weapon.interrupt(discard_attack=False)
             weapon.apply_sample(timestamp, strength)
         return True
@@ -111,8 +142,37 @@ class GameSimulation:
         self._ghosts[ghost.id] = ghost
         self._next_ghost_id = max(self._next_ghost_id, ghost.id + 1)
 
+    def set_utility_pressed(self, kind: UtilityWeapon, pressed: bool) -> None:
+        if self._phase is not GamePhase.RUNNING:
+            return
+        weapon = self._utility[kind]
+        selected = (kind is UtilityWeapon.SHIELD) == self._high_fog_loadout
+        if pressed and not selected:
+            return
+        weapon.apply_sample(self._elapsed, float(pressed))
+        charge = weapon.resolve_attack()
+        if charge is None:
+            return
+        definition = UTILITY_WEAPONS[kind]
+        strength = definition.max_strength * charge
+        end = self._elapsed + definition.max_duration * charge
+        if kind is UtilityWeapon.BOOST:
+            self._boost_speed, self._boost_until = strength, end
+        else:
+            self._shield_radius, self._shield_until = strength, end
+
     def _target_speed(self) -> float:
         target = self.config.speed_for(self._brain)
+        if self._elapsed < self._boost_until:
+            target += self._boost_speed
+        target *= min(
+            (UTILITY_WEAPONS[kind].charge_speed_multiplier
+             for kind, ability in self._utility.items()
+             if ability.phase in (WeaponPhase.CHARGING, WeaponPhase.READY)),
+            default=1.0,
+        )
+        if self._attack_slow_remaining > 0:
+            target *= 0.55
         return target * self.config.slow_multiplier if self._slow_remaining > 0 else target
 
     def snapshot(self) -> GameSnapshot:
@@ -135,6 +195,13 @@ class GameSimulation:
             slow_remaining=self._slow_remaining,
             elapsed=self._elapsed,
             stats=self._stats,
+            fog=self._fog,
+            high_fog_loadout=self._high_fog_loadout,
+            boost_charge=self._utility[UtilityWeapon.BOOST].charge_progress,
+            shield_charge=self._utility[UtilityWeapon.SHIELD].charge_progress,
+            boost_remaining=max(0.0, self._boost_until - self._elapsed),
+            shield_remaining=max(0.0, self._shield_until - self._elapsed),
+            last_possession_s=self._last_possession_s,
         )
 
     def _weapon_snapshot(self, hand: Hand, origin: Position, tangent: Position) -> WeaponSnapshot:
@@ -152,25 +219,53 @@ class GameSimulation:
         events: list[GameEvent] = []
         if self._finish_if_needed(events):
             return tuple(events)
-        recoil = self._resolve_attacks(events)
-        if recoil:
-            initial_s = self._cart_s
-            self._cart_s = max(0.0, initial_s - recoil)
-            self._move_ghosts(initial_s, self._cart_s, 0.0, events)
-            if self._finish_if_needed(events):
-                return tuple(events)
+        self._resolve_attacks(events)
 
         initial_s = self._cart_s
         travel_time = self._advance_rail(dt)
         for weapon in self._hands.values():
             weapon.advance_cooldown(travel_time)
+        step_start = self._elapsed
         self._elapsed += travel_time
+        for kind, weapon in self._utility.items():
+            if weapon.phase in (WeaponPhase.CHARGING, WeaponPhase.READY):
+                weapon.apply_sample(self._elapsed, 1.0)
+            effect_end = self._boost_until if kind is UtilityWeapon.BOOST else self._shield_until
+            weapon.advance_cooldown(max(0.0, self._elapsed - max(step_start, effect_end)))
+        self._advance_fog(travel_time)
         self._slow_remaining = max(0.0, self._slow_remaining - travel_time)
+        self._attack_slow_remaining = max(0.0, self._attack_slow_remaining - travel_time)
+        pending = []
+        for start, end in self._pending_attack_slows:
+            if start <= self._elapsed + EPSILON:
+                self._attack_slow_remaining = max(self._attack_slow_remaining, end - self._elapsed)
+            else:
+                pending.append((start, end))
+        self._pending_attack_slows = pending
         self._move_ghosts(initial_s, self._cart_s, travel_time, events)
         if not self._finish_if_needed(events):
             self._despawn_ghosts(events)
             self._spawn_if_due(events)
         return tuple(events)
+
+    def _advance_fog(self, dt: float) -> None:
+        gap = self._cart_s - self._monster_s
+        pressure = max(0.0, min(1.0, (12.0 - gap) / 9.0))
+        rate = FOG_RATE[self._brain] + 0.12 * pressure
+        possession_gain = 0.0
+        if self._last_possession_s is not None:
+            effect_end = self._last_possession_s + POSSESSION_FOG_DURATION
+            step_start = self._elapsed - dt
+            active_time = max(
+                0.0, min(self._elapsed, effect_end) - max(step_start, self._last_possession_s)
+            )
+            possession_gain = active_time * POSSESSION_FOG_GAIN / POSSESSION_FOG_DURATION
+
+        self._fog = max(0.0, min(1.0, self._fog + rate * dt + possession_gain))
+        if self._fog >= HIGH_FOG_LOADOUT_THRESHOLD:
+            self._high_fog_loadout = True
+        elif self._fog <= LOW_FOG_LOADOUT_THRESHOLD:
+            self._high_fog_loadout = False
 
     def _advance_rail(self, dt: float) -> float:
         # A fixed step first updates velocity within the acceleration limit,
@@ -182,14 +277,17 @@ class GameSimulation:
         finish_time = (self.track.length - self._cart_s) / self._speed if self._speed > 0 else inf
         closing_speed = self.config.monster_speed - self._speed
         gap = self._cart_s - self._monster_s
-        catch_time = (gap - self.config.catch_distance) / closing_speed if closing_speed > 0 else inf
+        shielded = self._elapsed < self._shield_until
+        catch_time = (gap - self.config.catch_distance) / closing_speed if closing_speed > 0 and not shielded else inf
         travel_time = min(dt, finish_time, catch_time)
         self._cart_s = min(self.track.length, self._cart_s + self._speed * travel_time)
         self._monster_s = min(self.track.length, self._monster_s + self.config.monster_speed * travel_time)
+        if shielded:
+            self._monster_s = min(self._monster_s, self._cart_s - self.config.catch_distance - 1e-6)
         return travel_time
 
     def _finish_if_needed(self, events: list[GameEvent]) -> bool:
-        if self._cart_s - self._monster_s <= self.config.catch_distance + EPSILON:
+        if self._elapsed >= self._shield_until and self._cart_s - self._monster_s <= self.config.catch_distance + EPSILON:
             self._phase = GamePhase.LOST
             kind = EventKind.LOST
         elif self._cart_s >= self.track.length - EPSILON:
@@ -202,11 +300,10 @@ class GameSimulation:
             weapon.interrupt(discard_attack=True)
         return True
 
-    def _resolve_attacks(self, events: list[GameEvent]) -> float:
+    def _resolve_attacks(self, events: list[GameEvent]) -> None:
         origin = self.track.position_at(self._cart_s)
         tangent = self.track.tangent_at(self._cart_s)
         hit_ids: set[int] = set()
-        recoil = 0.0
         shot_count = 0
         for hand, weapon in self._hands.items():
             mean = weapon.resolve_attack()
@@ -215,9 +312,12 @@ class GameSimulation:
             definition = weapon.definition
             area, target = self._aim_attack(hand, origin, tangent, mean)
             hit_ids.update(ghost.id for ghost in self._ghosts.values()
-                           if ghost.tag == definition.tag and area.intersects_circle(ghost.pos, ghost.hit_radius))
+                           if self._can_target_ghost(definition.tag, ghost)
+                           and area.intersects_circle(ghost.pos, ghost.hit_radius))
             events.append(GameEvent(EventKind.ATTACK, area, target.id if target else None, target.pos if target else origin))
-            recoil += definition.recoil
+            if definition.recoil > 0:
+                slow_start = self._elapsed + ATTACK_SLOW_DELAY
+                self._pending_attack_slows.append((slow_start, slow_start + definition.recoil))
             shot_count += 1
         for ghost_id in sorted(hit_ids):
             ghost = self._ghosts.pop(ghost_id)
@@ -225,14 +325,16 @@ class GameSimulation:
         if shot_count:
             self._stats = replace(self._stats, shots=self._stats.shots + shot_count,
                                   banished=self._stats.banished + len(hit_ids))
-        return recoil
+
+    def _can_target_ghost(self, weapon_tag: str, ghost: Ghost) -> bool:
+        return self.config.cross_color_attacks or ghost.tag == weapon_tag
 
     def _aim_attack(self, hand: Hand, origin: Position, tangent: Position, mean: float) -> tuple[AttackArea, Ghost | None]:
         weapon = self._hands[hand]
         definition = weapon.definition
         candidates = []
         for ghost in self._ghosts.values():
-            if ghost.tag != definition.tag:
+            if not self._can_target_ghost(definition.tag, ghost):
                 continue
             dx, dy = ghost.pos[0] - origin[0], ghost.pos[1] - origin[1]
             distance = hypot(dx, dy)
@@ -255,12 +357,26 @@ class GameSimulation:
             gx, gy = ghost.pos
             dx, dy = cart_start[0] - gx, cart_start[1] - gy
             separation = hypot(dx, dy)
-            max_travel = self.config.ghost_speed * dt
+            speed = self.config.ghost_speed if ghost.speed is None else ghost.speed
+            max_travel = speed * dt
             move_time_fraction = min(1.0, separation / max_travel) if max_travel > 0 else 1.0
             advance = min(1.0, max_travel / separation) if separation > 0 else 0.0
             dx, dy = dx * advance, dy * advance
-            if self._touches_ghost(path, ghost, (dx, dy), move_time_fraction):
+            shielded = self._elapsed < self._shield_until
+            protection = self._shield_radius if shielded else 0.0
+            if self._touches_ghost(path, ghost, (dx, dy), move_time_fraction, protection):
+                if shielded:
+                    del self._ghosts[ghost.id]
+                    events.append(GameEvent(EventKind.BANISH, ghost_id=ghost.id, pos=ghost.pos))
+                    self._stats = replace(self._stats, banished=self._stats.banished + 1)
+                    continue
+                if self._elapsed < self._boost_until:
+                    self._boost_until = self._elapsed
                 self._slow_remaining = self.config.slow_duration
+                self._last_possession_s = self._elapsed
+                for ability in self._utility.values():
+                    if ability.phase in CHARGING_PHASES:
+                        ability.interrupt(discard_attack=True)
                 del self._ghosts[ghost.id]
                 self._stats = replace(self._stats, possessions=self._stats.possessions + 1)
                 events.append(GameEvent(EventKind.POSSESSION, ghost_id=ghost.id, pos=ghost.pos))
@@ -268,8 +384,8 @@ class GameSimulation:
                 self._ghosts[ghost.id] = replace(ghost, pos=(gx + dx, gy + dy))
 
     def _touches_ghost(self, path: tuple[tuple[float, Position], ...], ghost: Ghost,
-                       displacement: Position, stop_at: float) -> bool:
-        radius = self.config.cart_radius + ghost.hit_radius
+                       displacement: Position, stop_at: float, protection: float = 0.0) -> bool:
+        radius = self.config.cart_radius + ghost.hit_radius + protection
 
         def relative(fraction: float, cart: Position) -> Position:
             travelled = min(1.0, fraction / stop_at) if stop_at else 0.0
@@ -314,7 +430,8 @@ class GameSimulation:
             return None
 
         cart_x, cart_y = self.track.position_at(self._cart_s)
-        approach_speed = max(config.v_relax, config.v_focus, config.v_stroop) + config.ghost_speed
+        speed = config.ghost_speed * self._ghost_speed_rng.uniform(0.75, 1.5)
+        approach_speed = max(config.v_relax, config.v_focus, config.v_stroop) + speed
         for _ in range(config.spawn_attempts):
             definition = self._rng.choice((config.left_weapon, config.right_weapon))
             s = self._cart_s + self._rng.uniform(config.spawn_ahead_min, max_ahead)
@@ -335,5 +452,5 @@ class GameSimulation:
                 continue
             if projected_s >= self.track.length:
                 continue
-            return Ghost(self._next_ghost_id, definition.tag, pos, config.ghost_radius)
+            return Ghost(self._next_ghost_id, definition.tag, pos, config.ghost_radius, speed=speed)
         return None

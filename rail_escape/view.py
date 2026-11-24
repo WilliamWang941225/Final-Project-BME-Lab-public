@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from math import atan2, ceil, cos, floor, pi, radians, sin, tau
+from math import hypot, atan2, ceil, cos, floor, pi, radians, sin, tau, asin, degrees, sqrt
 from random import Random
 
 import pygame
@@ -14,6 +14,16 @@ from .model import BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, We
 
 WINDOW_SIZE = (1280, 720)
 WORLD = pygame.Rect(0, 0, 1280, 533)
+CAMERA_HEADING_DEG = -20.0
+CAMERA_PITCH_DEG = 15  # degrees(asin(15 / 35))
+PIXELS_PER_UNIT = 40
+MAX_FOG_PIXELS_PER_UNIT = 100
+FLOOR_TILE_SIZE = 3
+FOG_CLEAR_DISTANCE = 3.0
+FOG_OPAQUE_DISTANCE = 10.0
+FOG_BASE_OPACITY = 0.25
+FOG_NEAR_FACTOR = 0.35
+FOG_COLOR = (245, 248, 250)
 TEXT = (232, 247, 238)
 MUTED = (155, 185, 176)
 TEAL = (116, 222, 174)
@@ -53,6 +63,7 @@ class GameView:
         self.track = track
         self.seed = seed
         self.camera = (0.0, 0.0)
+        self.pixels_per_unit = PIXELS_PER_UNIT
         self._soft_layer = pygame.Surface(WORLD.size, pygame.SRCALPHA)
         self._chinese_font = pygame.font.match_font("microsoftjhenghei,msjhenghei,notosanscjktc")
         self._font_file = self._chinese_font or pygame.font.match_font("segoeui,dejavusans,arial")
@@ -60,7 +71,9 @@ class GameView:
         self._effects: list[Effect] = []
         self._last_elapsed = 0.0
         self._forest = self._plant_forest(Random(seed))
+        self._cart_surface = pygame.Surface((100, 90), pygame.SRCALPHA)
         self._track_offsets = self._track_normals()
+        self._fog_layer = pygame.Surface(WORLD.size, pygame.SRCALPHA)
         self._sleepers = [
             (track.position_at(i * 0.72), track.tangent_at(i * 0.72))
             for i in range(ceil(track.length / 0.72))
@@ -93,8 +106,19 @@ class GameView:
         self.screen.blit(glyph, (x, y))
 
     def _project(self, pos: Position, z=0) -> tuple[int, int]:
-        dx, dy = pos[0] - self.camera[0], pos[1] - self.camera[1]
-        return round(450 + 35 * (dx + dy)), round(301 + 15 * (dy - dx) - z)
+        dx = pos[0] - self.camera[0]
+        dy = pos[1] - self.camera[1]
+
+        heading = radians(CAMERA_HEADING_DEG)
+        pitch = radians(CAMERA_PITCH_DEG)
+
+        right = -dx * sin(heading) + dy * cos(heading)
+        forward = dx * cos(heading) + dy * sin(heading)
+
+        return (
+            round(450 + self.pixels_per_unit * right),
+            round(301 - self.pixels_per_unit * sin(pitch) * forward - z),
+        )
 
     def _visible(self, x: int, y: int, margin: int) -> bool:
         return -margin < x < WORLD.width + margin and -margin < y < WORLD.height + margin
@@ -108,30 +132,39 @@ class GameView:
                 distance = self.track.distance(pos)
                 if distance < 1.45:
                     continue
-                kind = rng.randrange(6) if distance > 3.8 else rng.randrange(2)
+                kind = rng.randrange(6) if distance > 2.5 else rng.randrange(2)
                 props.append(Prop(pos, rng.uniform(0.76, 1.39), kind))
         return props
 
-    def _terrain(self):
-        self.screen.fill(FLOOR[1], WORLD)
-        cx, cy = (floor(coordinate / 3) for coordinate in self.camera)
+    def _floor_tiles(self):
+        size = FLOOR_TILE_SIZE
+        cx, cy = (floor(coordinate / size) for coordinate in self.camera)
         for i in range(cx - 10, cx + 11):
             for j in range(cy - 10, cy + 11):
-                x, y = 3 * i, 3 * j
-                sx, sy = self._project((x, y))
-                if not self._visible(sx, sy, 215):
+                x, y = size * i, size * j
+                corners = ((x, y), (x + size, y), (x + size, y + size), (x, y + size))
+                tile = [self._project(point) for point in corners]
+                xs, ys = zip(*tile)
+                if max(xs) < 0 or min(xs) >= WORLD.width or max(ys) < 0 or min(ys) >= WORLD.height:
                     continue
-                tile = [self._project(point) for point in ((x, y), (x + 3, y), (x + 3, y + 3), (x, y + 3))]
-                shade = (i * 13 ^ j * 19 ^ self.seed) % len(FLOOR)
-                pygame.draw.polygon(self.screen, FLOOR[shade], tile)
-                if shade == 0:
-                    pygame.draw.polygon(self.screen, FLOOR[2], [tile[0], tile[1], tile[3]])
+                yield i, j, (x + size / 2, y + size / 2), tile
+
+    def _terrain(self, tiles):
+        self.screen.fill(FLOOR[1], WORLD)
+        for i, j, _, tile in tiles:
+            shade = (i * 13 ^ j * 19 ^ self.seed) % len(FLOOR)
+            pygame.draw.polygon(self.screen, FLOOR[shade], tile)
+            if shade == 0:
+                pygame.draw.polygon(self.screen, FLOOR[2], [tile[0], tile[1], tile[3]])
+        zoom = self.pixels_per_unit / PIXELS_PER_UNIT
         for prop in self._forest:
             x, y = self._project(prop.pos)
-            if not self._visible(x, y, 90):
+            if not self._visible(x, y, round(90 * zoom)):
                 continue
             if prop.kind >= 2:
-                pygame.draw.ellipse(self.screen, (19, 41, 38), (x - 23, y - 9, 64 * prop.size, 20 * prop.size))
+                size = prop.size * zoom
+                pygame.draw.ellipse(self.screen, (19, 41, 38),
+                                    (x - 23 * zoom, y - 9 * zoom, 64 * size, 20 * size))
             elif prop.kind == 0:
                 for dx, dy in ((-6, 1), (1, 4), (9, 0)):
                     pygame.draw.line(self.screen, (58, 101, 78), (x + dx, y + dy), (x + dx - 3, y + dy - 7), 2)
@@ -144,6 +177,37 @@ class GameView:
             joined = first + second
             normals.append(joined / max(0.35, joined.dot(first)))
         return [*normals, edge_normals[-1]]
+
+    def _draw_fog(self, snapshot: GameSnapshot, tiles) -> None:
+        self._fog_layer.fill((0, 0, 0, 0))
+        max_opacity = FOG_BASE_OPACITY + (1.0 - FOG_BASE_OPACITY) * snapshot.fog
+        transition_width = FOG_OPAQUE_DISTANCE - FOG_CLEAR_DISTANCE
+        cart_x, cart_y = snapshot.cart_pos
+        half = FLOOR_TILE_SIZE / 2
+        subdivisions = 3
+        size = FLOOR_TILE_SIZE / subdivisions
+
+        for _, _, (x, y), tile in tiles:
+            dx, dy = abs(x - cart_x), abs(y - cart_y)
+            nearest = hypot(max(0.0, dx - half), max(0.0, dy - half))
+            farthest = hypot(dx + half, dy + half)
+            if farthest <= FOG_CLEAR_DISTANCE or nearest >= FOG_OPAQUE_DISTANCE:
+                factor = FOG_NEAR_FACTOR if farthest <= FOG_CLEAR_DISTANCE else 1.0
+                pygame.draw.polygon(self._fog_layer, (*FOG_COLOR, round(255 * max_opacity * factor)), tile)
+                continue
+
+            for i in range(subdivisions):
+                for j in range(subdivisions):
+                    x0, y0 = x - half + i * size, y - half + j * size
+                    distance = hypot(x0 + size / 2 - cart_x, y0 + size / 2 - cart_y)
+                    t = max(0.0, min(1.0, (distance - FOG_CLEAR_DISTANCE) / transition_width))
+                    blend = t * t * (3.0 - 2.0 * t)
+                    opacity = max_opacity * (FOG_NEAR_FACTOR + (1.0 - FOG_NEAR_FACTOR) * blend)
+                    corners = ((x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size))
+                    points = [self._project(point) for point in corners]
+                    pygame.draw.polygon(self._fog_layer, (*FOG_COLOR, round(255 * opacity)), points)
+
+        self.screen.blit(self._fog_layer, WORLD.topleft)
 
     def _rail_edge(self, offset: float) -> list[tuple[int, int]]:
         return [
@@ -176,8 +240,10 @@ class GameView:
             pygame.draw.polygon(self.screen, (37, 63, 58), ((x - 12, y), (x - 4, y - 11), (x + 9, y - 9), (x + 15, y + 1), (x + 2, y + 5)))
             pygame.draw.polygon(self.screen, shade, ((x - 10, y - 1), (x - 4, y - 11), (x + 9, y - 9), (x + 3, y - 3)))
             return
-        s = prop.size
-        pygame.draw.polygon(self.screen, (79, 74, 53), ((x - 4, y), (x + 5, y + 1), (x + 4, y - 43 * s), (x - 3, y - 43 * s)))
+        zoom = self.pixels_per_unit / PIXELS_PER_UNIT
+        s = prop.size * zoom
+        pygame.draw.polygon(self.screen, (79, 74, 53), ((x - 4 * zoom, y), (x + 5 * zoom, y + zoom),
+                             (x + 4 * zoom, y - 43 * s), (x - 3 * zoom, y - 43 * s)))
         for level in range(3):
             width, height = (30 - level * 5) * s, (27 + level * 19) * s
             peak = (x, y - height - 39 * s)
@@ -188,25 +254,37 @@ class GameView:
             pygame.draw.polygon(self.screen, shade, (peak, middle, right))
             pygame.draw.aaline(self.screen, (80, 128, 96), peak, left)
 
+    def _actor_zoom(self) -> float:
+        return (self.pixels_per_unit / PIXELS_PER_UNIT) ** 0.5
+
     def _cart(self, x: int, y: int, slowed: bool):
-        pygame.draw.ellipse(self.screen, (14, 30, 32), (x - 42, y - 9, 89, 24))
+        anchor_x, anchor_y = x, y
+        zoom = self._actor_zoom()
+        surface = self._cart_surface
+        surface.fill((0, 0, 0, 0))
+        x, y = 45, 75
+        pygame.draw.ellipse(surface, (14, 30, 32), (x - 42, y - 9, 89, 24))
         for wheel_x, wheel_y in ((x - 23, y + 5), (x + 23, y - 6)):
-            pygame.draw.circle(self.screen, (18, 28, 32), (wheel_x, wheel_y), 10)
-            pygame.draw.circle(self.screen, (131, 147, 139), (wheel_x, wheel_y), 6, 2)
-            pygame.draw.circle(self.screen, TEXT, (wheel_x, wheel_y), 2)
+            pygame.draw.circle(surface, (18, 28, 32), (wheel_x, wheel_y), 10)
+            pygame.draw.circle(surface, (131, 147, 139), (wheel_x, wheel_y), 6, 2)
+            pygame.draw.circle(surface, TEXT, (wheel_x, wheel_y), 2)
         rim = ((x - 43, y - 24), (x + 16, y - 44), (x + 48, y - 30), (x - 12, y - 9))
-        pygame.draw.polygon(self.screen, (99, 68, 53), (rim[0], rim[3], (x - 13, y + 12), (x - 35, y + 1)))
-        pygame.draw.polygon(self.screen, (156, 106, 68), (rim[3], rim[2], (x + 37, y - 8), (x - 13, y + 12)))
-        pygame.draw.polygon(self.screen, (34, 37, 36), rim)
-        pygame.draw.lines(self.screen, (210, 161, 106), True, rim, 4)
-        pygame.draw.polygon(self.screen, (37, 66, 67), ((x - 15, y - 18), (x - 12, y - 43), (x + 8, y - 49), (x + 18, y - 26)))
-        pygame.draw.line(self.screen, TEAL, (x - 17, y - 39), (x + 14, y - 44), 6)
-        pygame.draw.circle(self.screen, (211, 155, 113), (x + 2, y - 54), 11)
-        pygame.draw.arc(self.screen, (231, 182, 105), (x - 11, y - 69, 26, 25), 0.0, pi, 8)
-        pygame.draw.line(self.screen, (231, 182, 105), (x - 10, y - 54), (x + 17, y - 54), 4)
-        pygame.draw.circle(self.screen, (255, 219, 135), (x + 16, y - 58), 4)
-        pygame.draw.circle(self.screen, PURPLE if slowed else AMBER, (x + 39, y - 23), 5)
-        self._text(self.label("礦車", "CART"), x + 1, y - 95, 15, TEXT, bold=True, center=True)
+        pygame.draw.polygon(surface, (99, 68, 53), (rim[0], rim[3], (x - 13, y + 12), (x - 35, y + 1)))
+        pygame.draw.polygon(surface, (156, 106, 68), (rim[3], rim[2], (x + 37, y - 8), (x - 13, y + 12)))
+        pygame.draw.polygon(surface, (34, 37, 36), rim)
+        pygame.draw.lines(surface, (210, 161, 106), True, rim, 4)
+        pygame.draw.polygon(surface, (37, 66, 67), ((x - 15, y - 18), (x - 12, y - 43), (x + 8, y - 49), (x + 18, y - 26)))
+        pygame.draw.line(surface, TEAL, (x - 17, y - 39), (x + 14, y - 44), 6)
+        pygame.draw.circle(surface, (211, 155, 113), (x + 2, y - 54), 11)
+        pygame.draw.arc(surface, (231, 182, 105), (x - 11, y - 69, 26, 25), 0.0, pi, 8)
+        pygame.draw.line(surface, (231, 182, 105), (x - 10, y - 54), (x + 17, y - 54), 4)
+        pygame.draw.circle(surface, (255, 219, 135), (x + 16, y - 58), 4)
+        pygame.draw.circle(surface, PURPLE if slowed else AMBER, (x + 39, y - 23), 5)
+        if zoom != 1:
+            size = tuple(round(dimension * zoom) for dimension in surface.get_size())
+            surface = pygame.transform.smoothscale(surface, size)
+        self.screen.blit(surface, (anchor_x - round(x * zoom), anchor_y - round(y * zoom)))
+        self._text(self.label("礦車", "CART"), anchor_x + 1, anchor_y - round(95 * zoom), 15, TEXT, bold=True, center=True)
 
     def _monster(self, x: int, y: int):
         pygame.draw.ellipse(self.screen, (11, 26, 30), (x - 45, y - 10, 91, 27))
@@ -222,18 +300,21 @@ class GameView:
     def _ghost(self, x: int, y: int, tag: str, elapsed: float, ghost_id: int):
         blue = tag == "bell"
         accent, key = (BLUE, "F") if blue else (AMBER, "J")
-        bob = round(4 * sin(4 * elapsed + ghost_id))
-        pygame.draw.ellipse(self.screen, (15, 34, 41), (x - 20, y - 5, 40, 11))
+        zoom = self._actor_zoom()
+        bob = round(4 * zoom * sin(4 * elapsed + ghost_id))
+        pygame.draw.ellipse(self.screen, (15, 34, 41),
+                            (x - 20 * zoom, y - 5 * zoom, 40 * zoom, 11 * zoom))
         y += bob
+        outline = ((-16, -29), (16, -29), (15, -9), (6, -13), (0, -6), (-7, -13), (-16, -10))
         pygame.draw.polygon(self.screen, accent,
-                            ((x - 16, y - 29), (x + 16, y - 29), (x + 15, y - 9),
-                             (x + 6, y - 13), (x, y - 6), (x - 7, y - 13), (x - 16, y - 10)))
-        pygame.draw.ellipse(self.screen, accent, (x - 16, y - 47, 32, 32))
-        pygame.draw.circle(self.screen, INK, (x - 5, y - 31), 3)
-        pygame.draw.circle(self.screen, INK, (x + 6, y - 31), 3)
-        pygame.draw.rect(self.screen, INK, (x - 12, y - 74, 24, 22), border_radius=6)
-        pygame.draw.rect(self.screen, accent, (x - 12, y - 74, 24, 22), width=1, border_radius=6)
-        self._text(key, x, y - 72, 15, accent, bold=True, center=True)
+                            [(x + dx * zoom, y + dy * zoom) for dx, dy in outline])
+        pygame.draw.ellipse(self.screen, accent, (x - 16 * zoom, y - 47 * zoom, 32 * zoom, 32 * zoom))
+        for dx in (-5, 6):
+            pygame.draw.circle(self.screen, INK, (x + round(dx * zoom), y - round(31 * zoom)), round(3 * zoom))
+        label_y = y - round(47 * zoom) - 27
+        pygame.draw.rect(self.screen, INK, (x - 12, label_y, 24, 22), border_radius=6)
+        pygame.draw.rect(self.screen, accent, (x - 12, label_y, 24, 22), width=1, border_radius=6)
+        self._text(key, x, label_y + 2, 15, accent, bold=True, center=True)
 
     def _finish(self, posts: tuple[tuple[int, int], tuple[int, int]]):
         (x1, y1), (x2, y2) = posts
@@ -248,9 +329,10 @@ class GameView:
 
     def _draw_actors(self, snapshot: GameSnapshot):
         actors: list[tuple[int, Callable[[], None]]] = []
+        zoom = self.pixels_per_unit / PIXELS_PER_UNIT
         for prop in self._forest:
             x, y = self._project(prop.pos)
-            if prop.kind and self._visible(x, y, 110):
+            if prop.kind and self._visible(x, y, round(110 * zoom)):
                 actors.append((y, lambda x=x, y=y, prop=prop: self._tree_or_rock(x, y, prop)))
 
         x, y = self._project(snapshot.cart_pos)
@@ -260,7 +342,7 @@ class GameView:
             actors.append((y, lambda x=x, y=y: self._monster(x, y)))
         for ghost in snapshot.ghosts:
             x, y = self._project(ghost.pos)
-            if self._visible(x, y, 80):
+            if self._visible(x, y, round(51 * self._actor_zoom()) + 29):
                 actors.append((y, lambda x=x, y=y, ghost=ghost:
                                self._ghost(x, y, ghost.tag, snapshot.elapsed, ghost.id)))
 
@@ -313,7 +395,7 @@ class GameView:
             if event.kind is EventKind.ATTACK:
                 accent = BLUE if event.area.tag == "bell" else AMBER
                 x, y = self._project(event.area.origin)
-                self._text(self.label("後座", "RECOIL"), x - 35, y + 30 + round(age * 15), 14, accent, bold=True)
+                self._text(self.label("\u6e1b\u901f", "SLOWDOWN"), x - 35, y + 30 + round(age * 15), 14, accent, bold=True)
             if event.kind is EventKind.BANISH:
                 x, y = self._project(event.pos)
                 spread = 9 + age * 46
@@ -362,6 +444,8 @@ class GameView:
         label = self.label("附身減速", "POSSESSED") if snapshot.slow_remaining else self.label("礦車速度", "CART SPEED")
         self._text(label, 925, 29, 14, PURPLE if snapshot.slow_remaining else MUTED)
         self._text(f"{snapshot.speed:.1f} u/s", 925, 46, 23, bold=True)
+        self._text(self.label("迷霧", "FOG"), 1025, 29, 14, MUTED)
+        self._text(f"{snapshot.fog:.0%}", 1025, 46, 23, bold=True)
         phases = {
             GamePhase.WAITING: ("待開始", "WAITING"),
             GamePhase.RUNNING: ("行駛中", "RUNNING"),
@@ -372,8 +456,10 @@ class GameView:
         pygame.draw.rect(self.screen, (28, 63, 55), (1100, 33, 138, 34), border_radius=17)
         self._text(self.label(*phases[snapshot.phase]), 1169, 40, 16, TEAL, bold=True, center=True)
 
-    def _weapon_card(self, x: int, weapon: WeaponSnapshot, force: float, *, left: bool, keyboard: bool):
+    def _weapon_card(self, x: int, weapon: WeaponSnapshot, force: float, *, left: bool, keyboard: bool, selected: bool):
         accent, key, adjust = (BLUE, "F", "Q / E") if left else (AMBER, "J", "U / O")
+        if not selected and weapon.phase not in (WeaponPhase.CHARGING, WeaponPhase.READY):
+            accent = MUTED
         self._panel(pygame.Rect(x, 548, 389, 132))
         pygame.draw.rect(self.screen, accent, (x + 15, 562, 37, 32), border_radius=7)
         self._text(key, x + 33, 565, 21, INK, bold=True, center=True)
@@ -409,8 +495,8 @@ class GameView:
         self.screen.fill((9, 24, 27), (0, WORLD.bottom, WINDOW_SIZE[0], WINDOW_SIZE[1] - WORLD.bottom))
         pygame.draw.line(self.screen, BORDER, WORLD.bottomleft, WORLD.bottomright, 2)
         keyboard = inputs.force.source.keyboard
-        self._weapon_card(22, snapshot.left_weapon, inputs.left_force, left=True, keyboard=keyboard)
-        self._weapon_card(423, snapshot.right_weapon, inputs.right_force, left=False, keyboard=keyboard)
+        self._weapon_card(22, snapshot.left_weapon, inputs.left_force, left=True, keyboard=keyboard, selected=not snapshot.high_fog_loadout)
+        self._weapon_card(423, snapshot.right_weapon, inputs.right_force, left=False, keyboard=keyboard, selected=snapshot.high_fog_loadout)
         self._panel(pygame.Rect(824, 548, 434, 132))
         self._text(self.label("腦波狀態", "Brain state"), 840, 561, 22, bold=True)
         self._text(self.label(f"目標 {snapshot.target_speed:.1f} u/s", f"Target {snapshot.target_speed:.1f} u/s"),
@@ -449,7 +535,7 @@ class GameView:
             lines = [
                 self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed."),
                 *self._force_help(inputs),
-                self.label("武器有後座力，幽靈附身會使礦車暫時減速", "Casting recoils the cart. Ghost contact temporarily slows it."),
+                self.label("\u65bd\u653e\u6b66\u5668\u8207\u88ab\u9b3c\u9644\u8eab\u90fd\u6703\u66ab\u6642\u6e1b\u901f", "Casting and ghost contact temporarily slow the cart."),
             ]
             prompt = self.label("H  關閉說明", "H  Close help")
         elif phase is GamePhase.WAITING:
@@ -518,6 +604,7 @@ class GameView:
     def draw(self, snapshot: GameSnapshot, inputs: InputStatus, events: tuple[GameEvent, ...],
              *, help_open: bool = False, pause_reason: str = "", demo: bool = False):
         self.camera = snapshot.cart_pos
+        self.pixels_per_unit = PIXELS_PER_UNIT + (MAX_FOG_PIXELS_PER_UNIT - PIXELS_PER_UNIT) * snapshot.fog
         # Restart and start can both arrive before the next draw.
         if snapshot.phase is GamePhase.WAITING or snapshot.elapsed < self._last_elapsed:
             self._effects.clear()
@@ -526,11 +613,24 @@ class GameView:
         self._effects.extend(Effect(event, snapshot.elapsed) for event in events
                              if event.kind in (EventKind.ATTACK, EventKind.BANISH, EventKind.POSSESSION))
         self.screen.set_clip(WORLD)
-        self._terrain()
+        tiles = list(self._floor_tiles())
+        self._terrain(tiles)
         self._draw_track()
         self._world_effects(snapshot)
         self._draw_actors(snapshot)
+        self._draw_fog(snapshot, tiles)
         self._world_callouts(snapshot)
+        if snapshot.phase in (GamePhase.WAITING, GamePhase.RUNNING):
+            self._panel(pygame.Rect(22, 479, 390, 38))
+            for x, title, charge, remaining, color in (
+                (36, self.label("加速", "Boost"), snapshot.boost_charge, snapshot.boost_remaining, AMBER),
+                (227, self.label("護盾", "Shield"), snapshot.shield_charge, snapshot.shield_remaining, BLUE),
+            ):
+                key = "D" if x == 36 else "K"
+                amount = f"  {remaining:.1f}s" if remaining else f"  {charge:.0%}" if charge else ""
+                selected = (key == "K") == snapshot.high_fog_loadout
+                accent = color if selected or charge or remaining else MUTED
+                self._text(f"{key}  {title}{amount}", x, 488, 17, accent, bold=True)
         self._overlay(snapshot, inputs, help_open, pause_reason)
         self._header(snapshot, inputs, demo)
         self.screen.set_clip(None)

@@ -1,11 +1,11 @@
 from collections.abc import Callable
 
 from .geometry import EPSILON, AttackArea, Position
-from .model import GameConfig, Hand, WeaponDefinition, WeaponPhase, WeaponSnapshot
+from .model import GameConfig, Hand, UtilityWeaponDefinition, WeaponDefinition, WeaponPhase, WeaponSnapshot
 
 
-class Weapon:
-    def __init__(self, definition: WeaponDefinition, config: GameConfig):
+class ChargeAbility:
+    def __init__(self, definition: WeaponDefinition | UtilityWeaponDefinition, config: GameConfig):
         self.definition = definition
         self.config = config
         self.phase = WeaponPhase.IDLE
@@ -59,8 +59,12 @@ class Weapon:
                 self.phase = WeaponPhase.READY
 
         if neutral:
-            if self.phase is WeaponPhase.READY:
+            if isinstance(self.definition, UtilityWeaponDefinition):
+                if self.charge_progress >= self.definition.min_charge:
+                    self.queued_mean = self.charge_progress
+            elif self.phase is WeaponPhase.READY:
                 self.queued_mean = self._mean()
+            if self.queued_mean is not None:
                 self.phase = WeaponPhase.COOLDOWN
                 self.armed = False
             else:
@@ -71,7 +75,7 @@ class Weapon:
         if strength < self.config.force_off:
             self._clear_press()
             return
-        confirm = self.config.press_confirm
+        confirm = 0.0 if isinstance(self.definition, UtilityWeaponDefinition) else self.config.press_confirm
         if self._press_at is None and strength >= self.config.force_on:
             self._press_at = timestamp
         if self._press_at is not None and timestamp >= self._press_at + confirm:
@@ -81,6 +85,10 @@ class Weapon:
             self.phase = WeaponPhase.CHARGING
         elif strength < self.config.force_on:
             self._clear_press()
+
+    @property
+    def charge_progress(self) -> float:
+        return self._measured / self.definition.charge_time
 
     def _clear_press(self):
         self._press_at = None
