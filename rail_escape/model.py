@@ -121,7 +121,7 @@ class GameConfig:
     cart_accel: float = 3.0
     monster_speed: float = 3
     catch_distance: float = 0.9
-    cart_radius: float = 0.35
+    cart_radius: float = 0.7
     ghost_speed: float = 1.7
     ghost_radius: float = 0.3
     spawn_interval: float | None = 1.8  #3.6
