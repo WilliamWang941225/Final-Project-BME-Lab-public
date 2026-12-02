@@ -8,7 +8,8 @@
 | 檔案 | 用途 |
 |---|---|
 | `realtime_focus.py` | 即時判斷主程式：讀 EEG 串流 → 算特徵 → 輸出 P(Focus) 與狀態，可選 UDP 送出 |
-| `brain_receiver.py` | 遊戲端的 UDP 接收類別（不依賴 pygame） |
+| `brain_receiver.py` | 遊戲端的 UDP 接收類別（不依賴 pygame）；也接收遊戲內校正的狀態、回送指令 |
+| `eeg_game_calibration.py` | `--game-calibrate`：由遊戲視窗指揮個人校正的 UDP 協定與錄製流程 |
 | `pygame_eeg_demo.py` | 最小的 pygame 範例：球與能量條跟著專注程度移動 |
 | `bci_core.py` | 共用的前處理與特徵擷取（訓練與即時都用這個，確保特徵一致） |
 | `train_focus_relax.py` | 用多位受試者的資料訓練模型並評估 |
@@ -72,8 +73,11 @@ scikit-learn 一律 1.9.1。這個 3.11 環境不需要 pygame-ce 或 shapely。
 ### 常用指令
 
 ```
-# 接 BrainLink，先個人校正（每個狀態 40 秒），輸出同時送給遊戲（保留遲滯，狀態不會在 0.5 附近來回跳）
-python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40 --udp 127.0.0.1:9000
+# 搭配遊戲：接 BrainLink，個人校正（每個狀態 40 秒）顯示在遊戲視窗、由遊戲指揮，完成後輸出送給遊戲（保留遲滯）
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --game-calibrate 40 --udp 127.0.0.1:9000
+
+# 不開遊戲：在終端機按 Enter 做個人校正（每個狀態 40 秒）
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40
 
 # 不校正，直接用群體模型；低延遲模式（無遲滯，狀態較易閃爍，適合直接用 p_focus 做連續控制）
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
@@ -102,6 +106,7 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 | `--speed` | `replay` 播放速度，0 = 最快 | 1 |
 | `--calibrate N` | 即時個人校正：放鬆、專注各錄 N 秒（建議 40） | 0（不校正） |
 | `--calib-relax` / `--calib-focus` | `replay` 模式的校正檔 | |
+| `--game-calibrate N` | 由遊戲視窗指揮的個人校正，各錄 N 秒；需要 `--udp`，不能和上面兩種校正同時用 | 0（不使用） |
 | `--hop` | 輸出間隔（秒） | 1.0 |
 | `--ema` | P(Focus) 指數平滑係數，1 = 不平滑 | 0.5 |
 | `--hi` / `--lo` | 遲滯門檻：≥hi 轉 Focus、≤lo 轉 Relax | 0.6 / 0.4 |
@@ -113,6 +118,8 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 加 `--calibrate 40` 後，程式會提示：先請使用者**放鬆**（閉眼或看空白畫面）按 Enter，錄 40 秒；再請**專注**（例如心算、Stroop）按 Enter，錄 40 秒。
 每段的前 3 秒會丟掉（狀態轉換期）。之後用這些資料訓練一個個人模型，與群體模型各占 50% 混合。
 個人模型**不會存檔**，每次使用前都要重新校正。校正結束後程式才開始輸出。
+
+加 `--game-calibrate 40`（需要 `--udp`）時，不在終端機按 Enter，而是由遊戲視窗指揮：放鬆時畫面中央顯示注視點，專注時顯示 Stroop 字（默念字的顏色），並顯示錄製進度。遊戲端按 `S` 可略過校正（只用群體模型），`R` 從放鬆重錄；失敗時（例如有效窗太少）會顯示原因並可重錄。開始輸出後，遊戲按 `C` 會請本程式重新校正。兩邊共用同一個 UDP 通道：遊戲把指令回送到狀態封包的來源位址，協定見 `eeg_game_calibration.py`。
 
 ### 輸出
 
@@ -150,9 +157,11 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 
 兩個程式分開跑、在同一台電腦上，用 UDP 傳遞：
 
-1. 終端機 A：執行第 4 節的指令（含 `--udp 127.0.0.1:9000`），完成校正，看到「即時判斷開始」。
+1. 終端機 A：執行第 4 節的指令（含 `--game-calibrate 40 --udp 127.0.0.1:9000`）。
 2. 終端機 B：執行遊戲 `.\.venv\Scripts\python.exe run_game.py --eeg udp`（埠不是 9000 時用 `--eeg udp:<埠>`），
-   或最小範例 `python rail_escape/signal_input/pygame_eeg_demo.py`。
+   依遊戲視窗的指示完成放鬆／專注校正，暖機完成後就會進入開始畫面。
+   用舊的 `--calibrate 40` 在終端機校正也可以：遊戲會偵測到已有判斷結果，直接進入開始畫面。
+   最小範例 `python rail_escape/signal_input/pygame_eeg_demo.py` 不支援遊戲內校正，請用 `--calibrate`。
 
 遊戲端由 `rail_escape/inputs/eeg_udp.py` 接收：`Focus`／`Relax` 對應遊戲的 FOCUS／RELAX；分類器分不出 Stroop，
 所以按 `3` 強制 Stroop、按 `1`／`2` 交回腦波。超過 2 秒沒收到資料或 `valid` 為 False 時，遊戲以「訊號中斷」暫停。
@@ -274,7 +283,7 @@ python -m pytest tests/signal_input -q
 | `No module named 'BrainLinkParser'` / `DLL load failed` | SDK 檔不在 `realtime_focus.py` 的資料夾，或不是用 Python 3.11 執行（見第 2 節，另開 `.venv-eeg`） |
 | 找不到 / 連不上序列埠 | 照第 3 節重新確認埠號；Windows 要選「輸出」的那個 COM 埠；重新配對後埠號可能改變 |
 | 警告實際取樣率偏離 512 Hz | 判斷不可信；檢查藍牙連線與是否選對 COM 埠 |
-| 判斷一直偏向同一類 | 先做個人校正（`--calibrate 40`）；確認 raw 數值範圍與訓練資料（txt）相近 |
+| 判斷一直偏向同一類 | 先做個人校正（`--game-calibrate 40` 或 `--calibrate 40`）；確認 raw 數值範圍與訓練資料（txt）相近 |
 | 載入模型出現版本錯誤 | 用第 6 節指令在本機重新訓練 |
-| 遊戲收不到資料 | 先開腦波程式並完成校正；確認 `--udp` 的埠與 `BrainReceiver(port=...)` 相同；防火牆是否擋住本機 UDP |
+| 遊戲收不到資料 | 先開腦波程式（`--game-calibrate` 時在遊戲視窗完成校正）；確認 `--udp` 的埠與 `BrainReceiver(port=...)` 相同；防火牆是否擋住本機 UDP |
 | 模型 / 特徵不一致 | 改過 `bci_core.py` 後沒有重新訓練；重新訓練 |

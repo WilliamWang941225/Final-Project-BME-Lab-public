@@ -1,6 +1,6 @@
 # 森林礦車逃脫
 
-以鍵盤模擬 EEG 狀態與左右手 EMG 力量的可遊玩版本。礦車沿森林鐵軌前進，玩家在躲避追逐怪物的同時，使用兩把蓄力武器驅散幽靈。
+以鍵盤模擬 EEG 狀態與左右手 EMG 力量的可遊玩版本。礦車沿森林鐵軌前進，玩家在躲避追逐怪物的同時，用右手武器驅散幽靈，左手依腦波狀態使用護盾或加速。
 
 ## 開始遊玩
 
@@ -20,26 +20,37 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | --- | --- |
 | `Space` | 開始、暫停或繼續 |
 | `1` / `2` / `3` | Relax／Focus／Stroop：礦車快／中／慢（EEG 模式：`3` 強制 Stroop，`1`／`2` 交回腦波） |
-| 按住 `F`，再放開 | 左手鈴鐺蓄力；蓄滿後放開，發出圓形攻擊 |
-| 按住 `J`，再放開 | 右手提燈蓄力；蓄滿後放開，朝適用目標發出扇形攻擊 |
+| 按住 `J`，再放開 | 右手武器：按住越久，扇形 → 圓形；放開才出招（太早放開不攻擊） |
+| 按住 `F`，再放開 | 左手：Relax 時為護盾，Focus／Stroop 時為加速；蓄力越久效果越長 |
 | `Q` / `E` | 左手模擬力量減少／增加 10% |
 | `U` / `O` | 右手模擬力量減少／增加 10% |
-| `R` | 重新開始 |
+| `R` | 重新開始（校正畫面中：重錄） |
+| `S` | 校正畫面中：略過腦波個人校正 |
+| `C` | 重新校正（只在使用 EMG／EEG 硬體時） |
 | `H` | 顯示／隱藏操作說明 |
 | `Esc` | 關閉遊戲 |
 
-初始模擬力量為左右手各 75%。鍵盤不會量測真正肌肉力量；畫面上的百分比是可調整的模擬輸入。
+初始模擬力量為左右手各 75%。鍵盤不會量測真正肌肉力量；武器卡下方力量條上的白色指針就是目前的模擬力量。
 
-目前預設難度偏低，以便先檢查輸入與技能。預設種子下，保持 Focus 或 Relax 也可能不出招就通關；這不是正式難度設定。可以切到 Stroop 測試追逐失敗，或主動使用 F／J 測試兩種攻擊，再調整參數比較效果。
+目前預設難度偏低，以便先檢查輸入與技能。預設種子下，保持 Focus 或 Relax 也可能不出招就通關；這不是正式難度設定。可以切到 Stroop 測試追逐失敗，或主動使用 F／J 測試攻擊與護盾／加速，再調整參數比較效果。
 
 ## 玩法
 
-- **藍色幽靈使用左手鈴鐺，琥珀色幽靈使用右手提燈。** 幽靈也會標示對應按鍵。
-- 兩把武器的蓄力時間不同。提前放開不會攻擊；蓄滿後可以等待時機，放開才出招。
-- 蓄滿時固定平均力量。力量會影響攻擊範圍；蓄滿後再調整百分比不會改變這次攻擊。
-- 武器會自動瞄準可驅散的目標，兩把武器都能處理左右側。太早釋放可能打不到幽靈，空揮仍會產生後座力。
-- 出招使礦車沿鐵軌後退；幽靈附身造成暫時減速。被怪物追上失敗，到達終點通關。
-- 暫停、切離視窗或嚴重卡頓時取消蓄力，冷卻與世界暫停。先放開兩個武器鍵，再按 Space 繼續。
+- **幽靈只有一種**，不分顏色或按鍵；右手武器可以驅散任何幽靈。
+- **右手武器（J）**：按住時間 T 決定出招形狀。T < T1 只是蓄力，放開不攻擊；T1 ≤ T < T2 放開發出扇形；T ≥ T2 放開發出以礦車為中心的圓形，之後一直維持圓形。扇形會自動瞄準範圍內最近的幽靈。
+- **力量決定範圍**：按住期間的平均力量對應到力量等級（預設 5–30%、30–50%、50–70%、70–100% 四級），等級越高半徑越大。超過 T3 後取「任一段長度 T3 的時間窗」中最高的平均，所以多按不會讓等級下降。
+- **左手（F）**：Relax 時是**護盾**，Focus／Stroop 時是**加速**；開始蓄力的瞬間就鎖定種類，蓄力中切換腦波狀態不會改變。蓄力不足（卡片上的刻度）放開沒有效果；效果結束後才開始冷卻。
+- **冷卻中持續按住**：冷卻期間不累積；冷卻一結束就從那一刻開始蓄力，不必先放開。
+- 出招使礦車暫時減速；幽靈附身造成暫時減速。被怪物追上失敗，到達終點通關。
+- 暫停、切離視窗或嚴重卡頓時取消蓄力，冷卻與世界暫停。先放開兩個按鍵（或放鬆雙手），再按 Space 繼續。
+
+畫面下方的兩張卡片只用圖形表示狀態：
+
+- **左手卡**：標題只顯示目前可用的「護盾」或「加速」（鎖定時旁邊有鎖頭）。一條橫條表示整個循環：蓄力時填滿（刻度是最低蓄力）、效果期間以主色遞減、冷卻時以灰色遞減。
+- **右手武器卡**：
+  - 上方時間軸分成 [0,T1]、[T1,T2]、[T2,T3] 三段，下方的點／扇形／圓形圖示在到達該階段時亮起；目前段落未填滿的部分就是距離下一階段的時間。
+  - 下方力量條以色帶標出各力量等級：實心填色是平均力量，白色指針是即時力量，閃爍的刻度是下一級的門檻，也就是還需要再用力多少。
+  - 右側小雷達畫出每一級的範圍圈，並以目前形狀與半徑填色。
 
 若按著武器鍵切到別的視窗，並在視窗外放開，遊戲可能沒有收到這次放開。回到遊戲後，將對應的 F／J 再按一下並放開，接著按 Space，即可重新備妥。這樣可避免恢復遊戲時把舊的用力狀態當成新操作。
 
@@ -49,7 +60,7 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | --- | --- |
 | `rail_escape/model.py` | 設定、狀態與輸入／輸出資料 |
 | `rail_escape/geometry.py` | 鐵軌、範圍與接觸幾何 |
-| `rail_escape/weapons.py` | 各手蓄力、平均力量、冷卻與攻擊策略 |
+| `rail_escape/weapons.py` | 右手分段武器（時間 → 形狀、平均力量 → 等級）與左手護盾／加速的蓄力與冷卻 |
 | `rail_escape/simulation.py` | 唯一修改遊戲世界的核心 |
 | `rail_escape/inputs/base.py` | 輸入來源介面（`ForceSource`、`BrainSource`）與 `InputStatus`；不匯入 Pygame |
 | `rail_escape/inputs/combined.py` | 組合指令鍵、腦波來源與力量來源，產生核心使用的 `InputFrame` |
@@ -58,14 +69,15 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | `rail_escape/inputs/eeg_udp.py` | UDP 腦波來源（`--eeg udp`），接收 `realtime_focus.py` 的結果；不匯入 Pygame |
 | `rail_escape/inputs/factory.py` | 依 `--emg`／`--eeg` 參數建立力量／腦波來源 |
 | `rail_escape/signal_input/` | EMG（Arduino）與 EEG（BrainLink 專注／放鬆分類）訊號處理；說明見該資料夾的 `README.md`、`README_eeg.md` |
-| `rail_escape/view.py` | 等角森林畫面、鏡頭、HUD 與視覺回饋 |
+| `rail_escape/calibration.py` | 遊戲視窗內的 EMG／EEG 校正流程（不匯入 Pygame） |
+| `rail_escape/view.py` | 等角森林畫面、鏡頭、HUD、校正畫面與視覺回饋 |
 | `rail_escape/app.py` | 視窗事件與固定步進遊戲迴圈 |
 
 遊戲核心不匯入 Pygame。EEG／EMG 來源在輸入邊界產生相同格式的標準化資料，沿用目前玩法規則。
 
 ## 輸入來源
 
-指令鍵（Space、R、H、Esc）固定由鍵盤處理；腦波狀態與左右手力量來自可替換的來源：
+指令鍵（Space、R、H、Esc，以及校正用的 S、C）固定由鍵盤處理；腦波狀態與左右手力量來自可替換的來源：
 
 ```text
 KeyboardCommands ─┐
@@ -92,7 +104,7 @@ ForceSource ──────┘        └─> InputStatus ─> GameView（HUD
 .\.venv\Scripts\python.exe -m pip install -r requirements-hardware.txt
 ```
 
-開遊戲時會先在終端機做 4 段校準（左手放鬆／用力、右手放鬆／用力），完成後才開視窗。來源只回報 0～1 的力量；用力／放開門檻仍由 `GameConfig.force_on`／`force_off` 決定。超過 0.25 秒沒收到資料（例如 USB 被拔掉）就視為訊號中斷，遊戲暫停；接回後會自動重開序列埠。
+開視窗後、開始遊戲前，會先在遊戲視窗內做 4 段校準（左手放鬆／用力、右手放鬆／用力）：每段按 Space 後有 2 秒準備倒數，再錄 3 秒；用力與放鬆差距太小時會提示重錄。最後一步會顯示雙手的即時力量條與武器的力量等級刻度，確認每一級都能達到後按 Space 完成。之後可在等待或暫停畫面按 `C` 重新校正。來源只回報 0～1 的力量；用力／放開門檻仍由 `GameConfig.force_on`／`force_off` 決定。超過 0.25 秒沒收到資料（例如 USB 被拔掉）就視為訊號中斷，遊戲暫停；接回後會自動重開序列埠。
 
 ### EEG（`--eeg udp`）
 
@@ -102,13 +114,14 @@ ForceSource ──────┘        └─> InputStatus ─> GameView（HUD
 # 終端機 A（只需設定一次）
 py -3.11 -m venv .venv-eeg
 .\.venv-eeg\Scripts\python.exe -m pip install -r requirements-eeg.txt
-# 終端機 A：個人校正 40 秒×2 後開始送出結果（不要加 --fast，保留遲滯）
-.\.venv-eeg\Scripts\python.exe rail_escape\signal_input\realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <BrainLink COM 埠> --calibrate 40 --udp 127.0.0.1:9000
+# 終端機 A：個人校正（放鬆／專注各 40 秒）由遊戲視窗指揮，完成後開始送出結果（不要加 --fast，保留遲滯）
+.\.venv-eeg\Scripts\python.exe rail_escape\signal_input\realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <BrainLink COM 埠> --game-calibrate 40 --udp 127.0.0.1:9000
 
 # 終端機 B
 .\.venv\Scripts\python.exe run_game.py --eeg udp
 ```
 
+- `--game-calibrate` 時，校正步驟顯示在遊戲視窗：放鬆時注視中央的點，專注時看 Stroop 字並默念字的顏色；`S` 略過個人校正（用群體模型），`R` 從放鬆重錄。在遊戲中按 `C` 會請腦波程式重新校正。仍用舊的 `--calibrate`（終端機）也可以，遊戲會直接開始。
 - 分類器只分得出 Relax／Focus。EEG 模式下按 `3` 強制切到 **Stroop**，按 `1` 或 `2` 交回腦波控制；HUD 的來源名稱會顯示目前模式。
 - 還沒收到資料、超過 2 秒沒有更新，或分類程式回報訊號無效（電極接觸不良）時，遊戲不會開始或以「訊號中斷」暫停。
 - 跨受試者準確率約 70%，個人校正後約 78%（見 `README_eeg.md` 第 9 節），難度設計要能容忍判斷錯誤；隨時可改回 `--eeg keyboard`。
@@ -126,11 +139,14 @@ py -3.11 -m venv .venv-eeg
 | 幽靈生成最小軌道距離 `r` | `spawn_track_distance` |
 | 幽靈生成間隔 | `spawn_interval` |
 | 附身減速倍率／時間 | `slow_multiplier`、`slow_duration` |
-| 武器蓄力／冷卻／後退 | `WeaponDefinition.charge_time`、`cooldown`、`recoil` |
+| 右手武器 T1／T2／T3 | `StagedWeaponDefinition.cone_time`、`circle_time`、`full_time` |
+| 右手武器冷卻／後退減速／扇形角度 | `StagedWeaponDefinition.cooldown`、`recoil`、`cone_angle_deg` |
+| 力量等級與半徑 | `StagedWeaponDefinition.levels`（`StrengthLevel(min_strength, radius)` 的序列） |
+| 左手護盾／加速 | `UTILITY_WEAPONS` 的 `charge_time`、`cooldown`、`min_charge`、`max_duration` 等 |
 
-新增範圍或力量公式時，從 `geometry.py` 的攻擊策略介面擴充；只改數值的武器可以新增武器設定。
+**擴充力量等級**：在 `model.py` 的 `DEFAULT_LEVELS` 加一筆 `StrengthLevel(下限, 半徑)`。下限要遞增且介於 0～1，最後一級一直到 100%。HUD 的色帶、雷達圈與校正畫面的刻度都會自動跟著增加。
 
-目前畫面上的武器名稱與 F／J 幽靈標示針對內建鈴鐺／提燈；若更換武器名稱或 tag，需要同步擴充顯示對照。另有一項自訂設定限制：`press_confirm` 目前不可長於武器 `charge_time`，兩把預設武器不受影響。
+T1／T2／T3、半徑與冷卻目前都是暫定值，需要實際遊玩後調整。另有一項自訂設定限制：`press_confirm` 不可長於 `cone_time`（T1）。
 
 ## 驗證
 
@@ -144,7 +160,7 @@ py -3.11 -m venv .venv-eeg
 無視窗的畫面檢查：
 
 ```powershell
-.\.venv\Scripts\python.exe run_game.py --headless --demo --frames 316 --screenshot artifacts\preview.png
+.\.venv\Scripts\python.exe run_game.py --headless --demo --frames 400 --screenshot artifacts\preview.png
 ```
 
 ## 此階段範圍
