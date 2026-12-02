@@ -1,7 +1,9 @@
 """Domain API for Forest Rail Escape."""
 
-from .geometry import AttackArea, AttackPattern, AttackShape, AttackStrategy, Track
+from .geometry import AttackArea, AttackShape, Track
 from .model import (
+    AbilitySnapshot,
+    AttackStage,
     BrainState,
     EventKind,
     GameConfig,
@@ -12,14 +14,16 @@ from .model import (
     Ghost,
     Hand,
     InputFrame,
-    WeaponDefinition,
+    StagedWeaponDefinition,
+    StrengthLevel,
+    UtilityWeapon,
     WeaponPhase,
     WeaponSnapshot,
 )
 from .simulation import GameSimulation
 
 __all__ = [
-    "AttackArea", "AttackPattern", "AttackShape", "AttackStrategy", "BrainState", "EventKind", "GameConfig", "GameEvent",
-    "GamePhase", "GameSimulation", "GameSnapshot", "GameStats", "Ghost", "Hand", "InputFrame", "Track",
-    "WeaponDefinition", "WeaponPhase", "WeaponSnapshot",
+    "AbilitySnapshot", "AttackArea", "AttackShape", "AttackStage", "BrainState", "EventKind", "GameConfig",
+    "GameEvent", "GamePhase", "GameSimulation", "GameSnapshot", "GameStats", "Ghost", "Hand", "InputFrame",
+    "StagedWeaponDefinition", "StrengthLevel", "Track", "UtilityWeapon", "WeaponPhase", "WeaponSnapshot",
 ]

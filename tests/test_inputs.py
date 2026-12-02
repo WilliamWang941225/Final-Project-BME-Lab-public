@@ -9,7 +9,7 @@ from pathlib import Path
 import pygame
 import pytest
 
-from rail_escape import EventKind, GameConfig, GamePhase, GameSimulation, WeaponPhase
+from rail_escape import AttackStage, EventKind, GameConfig, GamePhase, GameSimulation, UtilityWeapon, WeaponPhase
 from rail_escape.app import GameApp
 from rail_escape.inputs import (
     CombinedInput, ForceStatus, InputSourceError, SignalSourceBase, SourceStatus, create_force_source,
@@ -73,36 +73,54 @@ def hold(app, frames):
 
 def test_hardware_strength_charges_and_casts_without_weapon_keys(app, emg):
     pump(app, *tap(pygame.K_SPACE))
-    pump(app, *tap(pygame.K_f))  # F belongs to the keyboard mock, not this source
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.IDLE
-    emg.left = 0.6
-    hold(app, 60)
-    weapon = app.game.snapshot().left_weapon
-    assert weapon.phase is WeaponPhase.READY
+    pump(app, *tap(pygame.K_j))  # J belongs to the keyboard mock, not this source
+    assert app.game.snapshot().right.phase is WeaponPhase.IDLE
+    emg.right = 0.6
+    hold(app, 70)
+    weapon = app.game.snapshot().right
+    assert weapon.phase is WeaponPhase.CHARGING
+    assert weapon.stage is AttackStage.CIRCLE
     assert weapon.mean == pytest.approx(0.6)
-    emg.left = 0.0
+    assert weapon.level == 3
+    emg.right = 0.0
     events = hold(app, 2)
-    assert [event.kind for event in events if event.kind is EventKind.ATTACK] == [EventKind.ATTACK]
+    attacks = [event.area for event in events if event.kind is EventKind.ATTACK]
+    assert len(attacks) == 1 and attacks[0].reach == weapon.radius
     assert app.game.snapshot().stats.shots == 1
+
+
+def test_left_hand_ability_follows_the_hardware_brain_state(app, emg):
+    pump(app, *tap(pygame.K_1), *tap(pygame.K_SPACE))
+    emg.left = 0.8
+    hold(app, 10)
+    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD
+    assert app.game.snapshot().left.locked
+    pump(app, *tap(pygame.K_2))
+    hold(app, 60)
+    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD     # locked at the press
+    emg.left = 0.0
+    hold(app, 2)
+    assert app.game.snapshot().shield_remaining > 0
+    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD     # still the running effect
 
 
 def test_signal_loss_pauses_and_resume_needs_reconnection_and_rest(app, emg):
     pump(app, *tap(pygame.K_SPACE))
-    emg.left = 0.75
+    emg.right = 0.75
     hold(app, 20)
     emg.connected = False
     pump(app)
     frozen = app.game.snapshot()
     assert frozen.phase is GamePhase.PAUSED
     assert app.pause_reason == "signal"
-    assert frozen.left_weapon.phase is WeaponPhase.IDLE
+    assert frozen.right.phase is WeaponPhase.IDLE
 
     pump(app, *tap(pygame.K_SPACE))
     assert app.game.snapshot() == frozen
     emg.connected = True
     pump(app, *tap(pygame.K_SPACE))  # still flexed
     assert app.game.snapshot() == frozen
-    emg.left = 0.0
+    emg.right = 0.0
     pump(app, *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.RUNNING
     assert app.game.snapshot().stats.shots == 0

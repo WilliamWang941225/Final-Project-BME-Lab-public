@@ -8,8 +8,10 @@ from uuid import uuid4
 import pygame
 import pytest
 
-from rail_escape import BrainState, EventKind, GameConfig, GameEvent, GamePhase, GameSimulation, Ghost, Hand, WeaponPhase
+from rail_escape import AttackStage, BrainState, EventKind, GameConfig, GameEvent, GamePhase, GameSimulation, Ghost, Hand, WeaponPhase
 from rail_escape.app import GameApp, run
+from rail_escape.calibration import CalibrationFlow, CalibrationScreen
+from rail_escape.inputs.keyboard import KeyboardBrain, KeyboardForce
 
 
 @pytest.fixture
@@ -47,17 +49,17 @@ def hold(app, frames):
         pump(app)
 
 
+def ready_to_strike(weapon):
+    return weapon.phase is WeaponPhase.CHARGING and weapon.stage is not AttackStage.CHARGING
+
+
 def test_keyboard_maps_modes_to_cart_target(app):
     pump(app, *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.RUNNING
-    for key, state, speed in (
-        (pygame.K_1, BrainState.RELAX, 2.8),
-        (pygame.K_3, BrainState.STROOP, 1.4),
-        (pygame.K_2, BrainState.FOCUS, 2.2),
-    ):
+    for key, state in ((pygame.K_1, BrainState.RELAX), (pygame.K_3, BrainState.STROOP), (pygame.K_2, BrainState.FOCUS)):
         pump(app, *tap(key))
         assert app.game.snapshot().brain is state
-        assert app.game.snapshot().target_speed == speed
+        assert app.game.snapshot().target_speed == app.game.config.speed_for(state)
 
 
 def test_force_controls_are_independent_clamped_and_ignore_repeats(app):
@@ -73,47 +75,51 @@ def test_force_controls_are_independent_clamped_and_ignore_repeats(app):
     pump(app, *tap(pygame.K_e), *tap(pygame.K_u))
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_f), press(pygame.K_j))
     hold(app, 84)
-    assert app.game.snapshot().left_weapon.mean == pytest.approx(0.30)
-    assert app.game.snapshot().right_weapon.mean == pytest.approx(0.90)
+    state = app.game.snapshot()
+    assert state.right.mean == pytest.approx(0.90)
+    assert state.right.level == 4
+    assert state.left.phase is WeaponPhase.CHARGING
 
 
-def test_two_release_edges_in_one_frame_cast_once_each_from_the_same_pose(app):
+def test_release_edges_in_one_frame_and_holding_through_the_cooldown(app):
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_f), press(pygame.K_j))
     hold(app, 84)
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.READY
-    assert app.game.snapshot().right_weapon.phase is WeaponPhase.READY
+    assert app.game.snapshot().right.stage is AttackStage.CIRCLE
+    assert app.game.snapshot().left.charge == 1
+    # F is released and pressed again in the same poll, then held through the boost and its cooldown.
     events = pump(app, release(pygame.K_f), press(pygame.K_f), release(pygame.K_j), elapsed=0)
     events += pump(app)
     attacks = [event.area for event in events if event.kind is EventKind.ATTACK]
-    assert [attack.hand for attack in attacks] == [Hand.LEFT, Hand.RIGHT]
-    assert attacks[0].origin == attacks[1].origin
-    assert app.game.snapshot().stats.shots == 2
-    hold(app, 110)
-    assert app.game.snapshot().stats.shots == 2
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.IDLE
-    assert not app.game.snapshot().left_weapon.armed
+    assert [attack.hand for attack in attacks] == [Hand.RIGHT]
+    assert app.game.snapshot().boost_remaining > 0
+    assert app.game.snapshot().left.phase is WeaponPhase.COOLDOWN
+    hold(app, 130)
+    state = app.game.snapshot()
+    assert state.stats.shots == 1
+    assert state.left.phase is WeaponPhase.CHARGING and state.left.charge > 0
 
 
 def test_early_release_cancels_charge(app):
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 12)
-    assert app.game.snapshot().right_weapon.phase is WeaponPhase.CHARGING
+    assert app.game.snapshot().right.phase is WeaponPhase.CHARGING
+    assert app.game.snapshot().right.stage is AttackStage.CHARGING
     pump(app, release(pygame.K_j))
-    assert app.game.snapshot().right_weapon.phase is WeaponPhase.IDLE
+    assert app.game.snapshot().right.phase is WeaponPhase.IDLE
     assert app.game.snapshot().stats.shots == 0
 
 
 @pytest.mark.parametrize("suspend", ["space", "focus", "stall"])
 def test_suspend_requires_release_and_a_new_space_press(app, suspend):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.READY
+    assert ready_to_strike(app.game.snapshot().right)
     if suspend == "space":
         pump(app, *tap(pygame.K_SPACE))
     elif suspend == "focus":
         pump(app, pygame.event.Event(pygame.WINDOWFOCUSLOST))
         # SDL can synthesize a release when the window loses keyboard focus.
-        pump(app, release(pygame.K_f), *tap(pygame.K_SPACE))
+        pump(app, release(pygame.K_j), *tap(pygame.K_SPACE))
         pump(app, pygame.event.Event(pygame.WINDOWFOCUSGAINED))
     else:
         before = app.game.snapshot()
@@ -121,16 +127,16 @@ def test_suspend_requires_release_and_a_new_space_press(app, suspend):
         assert app.game.snapshot().elapsed == before.elapsed
     frozen = app.game.snapshot()
     assert frozen.phase is GamePhase.PAUSED
-    assert frozen.left_weapon.phase is WeaponPhase.IDLE
+    assert frozen.right.phase is WeaponPhase.IDLE
     pump(app, press(pygame.K_SPACE), press(pygame.K_SPACE, repeat=True))
-    pump(app, release(pygame.K_f), press(pygame.K_SPACE))
+    pump(app, release(pygame.K_j), press(pygame.K_SPACE))
     assert app.game.snapshot() == frozen
     pump(app, release(pygame.K_SPACE), *tap(pygame.K_SPACE))
     hold(app, 60)
     resumed = app.game.snapshot()
     assert resumed.phase is GamePhase.RUNNING
     assert resumed.stats.shots == 0
-    assert resumed.left_weapon.phase is WeaponPhase.IDLE
+    assert resumed.right.phase is WeaponPhase.IDLE
 
 
 def test_focus_loss_requires_release_of_weapon_pressed_earlier_in_the_same_poll(app):
@@ -143,16 +149,16 @@ def test_focus_loss_requires_release_of_weapon_pressed_earlier_in_the_same_poll(
 
 
 def test_sdl_release_before_focus_loss_cannot_rearm_weapon(app):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.READY
-    pump(app, release(pygame.K_f), pygame.event.Event(pygame.WINDOWFOCUSLOST))
+    assert ready_to_strike(app.game.snapshot().right)
+    pump(app, release(pygame.K_j), pygame.event.Event(pygame.WINDOWFOCUSLOST))
     pump(app, pygame.event.Event(pygame.WINDOWFOCUSGAINED), *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.PAUSED
     assert app.game.snapshot().stats.shots == 0
-    pump(app, release(pygame.K_f), *tap(pygame.K_SPACE))
+    pump(app, release(pygame.K_j), *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.RUNNING
-    assert app.game.snapshot().left_weapon.armed
+    assert app.game.snapshot().right.armed
 
 
 def test_focus_loss_without_weapon_held_allows_resume(app):
@@ -163,47 +169,47 @@ def test_focus_loss_without_weapon_held_allows_resume(app):
 
 
 def test_observed_release_casts_before_catchup_can_end_game(app):
-    app.game = GameSimulation(GameConfig(spawn_interval=None, monster_speed=2.3, monster_initial_s=9.0))
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    app.game = GameSimulation(GameConfig(spawn_interval=None, monster_speed=2.3, monster_initial_s=9.0, v_focus=2.2))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 54)
     before = app.game.snapshot()
-    assert before.left_weapon.phase is WeaponPhase.READY
+    assert ready_to_strike(before.right)
     assert before.chase_gap == pytest.approx(0.91)
-    events = pump(app, release(pygame.K_f), elapsed=0.12)
+    events = pump(app, release(pygame.K_j), elapsed=0.12)
     assert [event.kind for event in events] == [EventKind.ATTACK, EventKind.LOST]
     assert events[0].area.origin == before.cart_pos
     assert app.game.snapshot().stats.shots == 1
 
 
 def test_release_before_manual_pause_casts_in_queue_order(app):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    events = pump(app, release(pygame.K_f), *tap(pygame.K_SPACE))
+    events = pump(app, release(pygame.K_j), *tap(pygame.K_SPACE))
     assert [event.kind for event in events] == [EventKind.ATTACK]
     assert app.game.snapshot().phase is GamePhase.PAUSED
     assert app.game.snapshot().stats.shots == 1
 
 
 def test_substep_poll_keeps_near_limit_release_fresh(app):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
     before = app.game.snapshot()
-    assert before.left_weapon.phase is WeaponPhase.READY
+    assert ready_to_strike(before.right)
 
     assert pump(app, elapsed=0.010) == ()
     assert app.game.snapshot().elapsed == before.elapsed
 
-    events = pump(app, release(pygame.K_f), elapsed=0.245)
+    events = pump(app, release(pygame.K_j), elapsed=0.245)
     assert [event.kind for event in events] == [EventKind.ATTACK]
     assert events[0].area.origin == before.cart_pos
     assert app.game.snapshot().stats.shots == 1
 
 
 def test_stalled_poll_discards_weapon_release(app):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.READY
-    assert pump(app, release(pygame.K_f), elapsed=0.5) == ()
+    assert ready_to_strike(app.game.snapshot().right)
+    assert pump(app, release(pygame.K_j), elapsed=0.5) == ()
     assert app.game.snapshot().phase is GamePhase.PAUSED
     assert app.game.snapshot().stats.shots == 0
 
@@ -248,16 +254,41 @@ def test_banishment_feedback_draws_every_reported_ghost(app):
         pygame.font.quit()
 
 
+def test_hud_draws_every_weapon_stage_and_left_ability(app):
+    from rail_escape.view import GameView, LEFT_CARD, RIGHT_CARD, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7)
+        pump(app, *tap(pygame.K_1), *tap(pygame.K_SPACE), press(pygame.K_f), press(pygame.K_j))
+        frames = {}
+        for stage, frames_held in ((AttackStage.CHARGING, 10), (AttackStage.CONE, 20), (AttackStage.CIRCLE, 40)):
+            hold(app, frames_held)
+            state = app.game.snapshot()
+            assert state.right.stage is stage
+            view.draw(state, app.input.status(), ())
+            frames[stage] = pygame.image.tobytes(screen.subsurface(RIGHT_CARD), "RGB")
+        assert len(set(frames.values())) == 3
+        shield = pygame.image.tobytes(screen.subsurface(LEFT_CARD), "RGB")
+        pump(app, release(pygame.K_f), release(pygame.K_j), *tap(pygame.K_2))
+        pump(app)
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        assert pygame.image.tobytes(screen.subsurface(LEFT_CARD), "RGB") != shield
+    finally:
+        pygame.font.quit()
+
+
 def test_pause_freezes_cooldown_slowdown_and_world_ticks(app):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    pump(app, release(pygame.K_f))
+    pump(app, release(pygame.K_j))
     pump(app)
-    app.game.add_ghost(Ghost(1, "lantern", app.game.snapshot().cart_pos))
+    app.game.add_ghost(Ghost(1, "ghost", app.game.snapshot().cart_pos))
     pump(app)
     pump(app, *tap(pygame.K_SPACE))
     frozen = app.game.snapshot()
-    assert frozen.left_weapon.cooldown_remaining > 0
+    assert frozen.right.cooldown_remaining > 0
     assert frozen.slow_remaining > 0
     hold(app, 40)
     assert app.game.snapshot() == frozen
@@ -267,14 +298,14 @@ def test_pause_freezes_cooldown_slowdown_and_world_ticks(app):
 
 
 def test_restart_rearms_on_neutral_without_rewinding_input_time(app):
-    pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
     pump(app, *tap(pygame.K_r), *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.WAITING
     assert app.game.snapshot().elapsed == 0
-    pump(app, release(pygame.K_f), *tap(pygame.K_SPACE), press(pygame.K_f))
+    pump(app, release(pygame.K_j), *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    pump(app, release(pygame.K_f))
+    pump(app, release(pygame.K_j))
     pump(app)
     assert app.game.snapshot().stats.shots == 1
 
@@ -286,9 +317,9 @@ def test_restart_and_start_in_one_poll_clear_previous_run_effects(app):
     try:
         screen = pygame.Surface(WINDOW_SIZE)
         view = GameView(screen, app.game.track, seed=7)
-        pump(app, *tap(pygame.K_SPACE), press(pygame.K_f))
+        pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
         hold(app, 120)
-        attacks = pump(app, release(pygame.K_f))
+        attacks = pump(app, release(pygame.K_j))
         assert [event.kind for event in attacks] == [EventKind.ATTACK]
         view.draw(app.game.snapshot(), app.input.status(), attacks)
 
@@ -313,6 +344,103 @@ def test_help_toggle_ignores_repeats_and_escape_quits(app):
     assert not app.help_open
     pump(app, press(pygame.K_ESCAPE))
     assert not app.running
+
+
+# ---- calibration before play -----------------------------------------------------
+
+class FakeTask:
+    """Records the keys routed to it; finishes after two confirms."""
+
+    def __init__(self):
+        self.calls = []
+        self.done = False
+        self.restarts = 0
+
+    def confirm(self, now):
+        self.calls.append(("confirm", now))
+        self.done = sum(call[0] == "confirm" for call in self.calls) >= 2
+
+    def redo(self, now):
+        self.calls.append(("redo", now))
+
+    def skip(self, now):
+        self.calls.append(("skip", now))
+
+    def update(self, now):
+        pass
+
+    def restart(self):
+        self.restarts += 1
+        self.done = False
+        self.calls.clear()
+
+    def screen(self, now):
+        return CalibrationScreen(("校正", "Calibration"), 1, 1, (("說明", "Instructions"),), ("Space", "Space"))
+
+
+@pytest.fixture
+def calibrating(app):
+    task = FakeTask()
+    app.calibration = CalibrationFlow([task])
+    return app, task
+
+
+def test_calibration_runs_before_the_game_and_ignores_play_input(calibrating):
+    app, task = calibrating
+    assert app.calibrating
+    pump(app, *tap(pygame.K_r), *tap(pygame.K_s), press(pygame.K_j))
+    pump(app, release(pygame.K_j), *tap(pygame.K_SPACE))
+    assert [call[0] for call in task.calls] == ["redo", "skip", "confirm"]
+    assert app.game.snapshot().phase is GamePhase.WAITING
+    assert app.calibration_screen() is not None
+    pump(app, *tap(pygame.K_SPACE))
+    assert not app.calibrating and app.calibration_screen() is None
+    assert app.game.snapshot().phase is GamePhase.WAITING
+    pump(app, *tap(pygame.K_SPACE))
+    assert app.game.snapshot().phase is GamePhase.RUNNING
+
+
+def test_c_recalibrates_and_pauses_a_running_game(calibrating):
+    app, task = calibrating
+    pump(app, *tap(pygame.K_SPACE))
+    pump(app, *tap(pygame.K_SPACE))
+    pump(app, *tap(pygame.K_SPACE))
+    assert app.game.snapshot().phase is GamePhase.RUNNING
+    pump(app, *tap(pygame.K_c))
+    assert app.calibrating and task.restarts == 1
+    assert app.game.snapshot().phase is GamePhase.PAUSED
+    assert app.pause_reason == "manual"
+
+
+def test_escape_quits_during_calibration(calibrating):
+    app, _ = calibrating
+    pump(app, press(pygame.K_ESCAPE))
+    assert not app.running
+
+
+def test_keyboard_sources_need_no_calibration():
+    assert not CalibrationFlow.from_sources(KeyboardForce(), KeyboardBrain()).available
+    assert not CalibrationFlow.from_sources(None, None).available
+
+
+def test_view_draws_the_calibration_screen(calibrating):
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    app, _ = calibrating
+    pygame.font.init()
+    try:
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7)
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        plain = pygame.image.tobytes(screen, "RGB")
+        for visual in ("", "fixation", "stroop", "emg"):
+            calibration = CalibrationScreen(("校正", "Calibration"), 2, 5, (("說明", "Instructions"),), None,
+                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, 3,
+                                            ((("左手", "Left"), 0.6),), (0.05, 0.3, 0.5, 0.7), 1, 2)
+            view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration, can_calibrate=True)
+            assert pygame.image.tobytes(screen, "RGB") != plain
+    finally:
+        pygame.font.quit()
 
 
 def test_launcher_headless_renders_exactly_requested_frames_from_another_cwd():

@@ -5,6 +5,9 @@ and pyserial: ``pip install -r requirements-hardware.txt``). Only the
 normalized ``level`` is reported; the reader's own ``active`` flag is ignored
 because press/release thresholds belong to ``GameConfig``.
 
+Calibration (left rest / flex, right rest / flex) runs in the game window
+before play: see ``calibration_task`` and ``rail_escape/calibration.py``.
+
 This module must not import pygame.
 """
 
@@ -23,17 +26,16 @@ def _clamp(value: float) -> float:
 class EMGSerialForce(SignalSourceBase):
     """Left/right hand strength from the dual-channel EMG Arduino.
 
-    Opening the port waits for the Arduino to reboot, then runs the 4-step
-    calibration in the terminal, so create it before the game window opens.
+    Opening the port waits for the Arduino to reboot and send its first data;
+    the window then calibrates the reader through ``calibration_task``.
     """
 
     def __init__(self, port: str, *, rest_threshold: float, stale_after: float = STALE_AFTER,
                  reader=None, first_data_timeout: float = FIRST_DATA_TIMEOUT):
-        """``reader`` replaces the serial reader (tests); it is then not calibrated."""
+        """``reader`` replaces the serial reader (tests)."""
         self.port = port
         self.rest_threshold = rest_threshold
-        own_reader = reader is None
-        if own_reader:
+        if reader is None:
             reader = EMGReader(port)
         reader.stale_after = stale_after
         self.reader = reader
@@ -41,8 +43,6 @@ class EMGSerialForce(SignalSourceBase):
             reader.close()
             raise InputSourceError(
                 f"{port} 沒有送出 EMG 資料：請確認這是 Arduino 的序列埠，且已燒錄 emg_to_pc_dual.ino")
-        if own_reader:
-            reader.calibrate()
 
     def _wait_for_data(self, timeout: float) -> bool:
         end = time.monotonic() + timeout
@@ -55,6 +55,11 @@ class EMGSerialForce(SignalSourceBase):
     @property
     def connected(self) -> bool:
         return self.reader.connected
+
+    def calibration_task(self, bands=()):
+        """The 4-step rest / flex calibration, shown in the game window."""
+        from ..calibration import EMGCalibrationTask
+        return EMGCalibrationTask(self.reader, bands)
 
     def _levels(self) -> tuple[float, float]:
         return _clamp(self.reader.left.level), _clamp(self.reader.right.level)

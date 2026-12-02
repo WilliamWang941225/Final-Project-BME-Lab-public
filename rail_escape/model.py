@@ -3,7 +3,7 @@ from enum import Enum
 from numbers import Real
 from sys import float_info
 
-from .geometry import AttackArea, AttackPattern, AttackShape, AttackStrategy, Position, Track
+from .geometry import AttackArea, Position, Track
 
 
 class BrainState(str, Enum):
@@ -21,6 +21,8 @@ class GamePhase(str, Enum):
 
 
 class UtilityWeapon(str, Enum):
+    """The left hand's abilities; the brain state picks one when a charge starts."""
+
     BOOST = "boost"
     SHIELD = "shield"
 
@@ -33,8 +35,15 @@ class Hand(str, Enum):
 class WeaponPhase(str, Enum):
     IDLE = "idle"
     CHARGING = "charging"
-    READY = "ready"
     COOLDOWN = "cooldown"
+
+
+class AttackStage(str, Enum):
+    """What releasing the right hand does after holding for T seconds."""
+
+    CHARGING = "charging"   # T < T1: releasing does nothing
+    CONE = "cone"           # T1 <= T < T2
+    CIRCLE = "circle"       # T >= T2 (T3 only ends the strength window)
 
 
 class EventKind(str, Enum):
@@ -47,8 +56,16 @@ class EventKind(str, Enum):
     LOST = "lost"
 
 
+GHOST_TAG = "ghost"
+
+
 def finite_number(value: object) -> bool:
     return isinstance(value, Real) and not isinstance(value, bool) and -float_info.max <= value <= float_info.max
+
+
+def ability_for(brain: "BrainState") -> UtilityWeapon:
+    """Relax shields; Focus and Stroop boost."""
+    return UtilityWeapon.SHIELD if brain is BrainState.RELAX else UtilityWeapon.BOOST
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,25 +77,90 @@ class InputFrame:
 
 
 @dataclass(frozen=True, slots=True)
-class WeaponDefinition:
-    name: str
-    tag: str
-    charge_time: float
-    cooldown: float
-    recoil: float  # Attack slowdown duration in seconds.
-    pattern: AttackStrategy
+class StrengthLevel:
+    """A mean-strength range ``[min_strength, next level's min_strength)`` and its attack radius."""
+
+    min_strength: float
+    radius: float
+
+
+# EMG mean strength -> level -> radius. Add a level by adding an entry.
+DEFAULT_LEVELS = (
+    StrengthLevel(0.05, 2.0),
+    StrengthLevel(0.30, 3.0),
+    StrengthLevel(0.50, 4.2),
+    StrengthLevel(0.70, 5.5),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StagedWeaponDefinition:
+    """The right hand's weapon. Hold time picks the shape; mean strength picks the radius.
+
+    ``cone_time`` (T1), ``circle_time`` (T2) and ``full_time`` (T3) are seconds of
+    holding. Past T3 the attack stays a circle and the strength is the best mean
+    over any T3-long window of the hold.
+    """
+
+    cone_time: float = 0.4
+    circle_time: float = 1.0
+    full_time: float = 1.6
+    cooldown: float = 0.7
+    recoil: float = 0.35  # Attack slowdown duration in seconds.
+    cone_angle_deg: float = 90.0
+    levels: tuple[StrengthLevel, ...] = DEFAULT_LEVELS
 
     def __post_init__(self):
-        if not all(isinstance(text, str) and text.strip() for text in (self.name, self.tag)):
-            raise ValueError("A weapon needs a name and a ghost tag")
-        values = (self.charge_time, self.cooldown, self.recoil)
-        if not all(finite_number(value) and value >= 0 for value in values) or self.charge_time == 0:
-            raise ValueError("Weapon timings and recoil must be finite, with a positive charge time")
-        if not isinstance(self.pattern, AttackStrategy) or not callable(self.pattern.build_area):
-            raise ValueError("A weapon needs an attack pattern")
-        reach = self.pattern.max_reach
-        if not finite_number(reach) or reach <= 0:
-            raise ValueError("An attack pattern needs a finite, positive maximum reach")
+        times = (self.cone_time, self.circle_time, self.full_time)
+        if not all(finite_number(value) for value in (*times, self.cooldown, self.recoil, self.cone_angle_deg)):
+            raise ValueError("Weapon timings, recoil and cone angle must be finite")
+        if not 0 < self.cone_time < self.circle_time < self.full_time:
+            raise ValueError("Weapon stage times need 0 < T1 < T2 < T3")
+        if self.cooldown < 0 or self.recoil < 0:
+            raise ValueError("Weapon cooldown and recoil must be nonnegative")
+        if not 0 < self.cone_angle_deg <= 180:
+            raise ValueError("Cone angle must be in (0, 180] degrees")
+        levels = tuple(self.levels)
+        if not levels or not all(isinstance(level, StrengthLevel) for level in levels):
+            raise ValueError("A weapon needs at least one strength level")
+        bounds = [level.min_strength for level in levels]
+        if not all(finite_number(bound) and 0 <= bound < 1 for bound in bounds):
+            raise ValueError("Strength level bounds must lie in [0, 1)")
+        if any(low >= high for low, high in zip(bounds, bounds[1:])):
+            raise ValueError("Strength level bounds must strictly increase")
+        if not all(finite_number(level.radius) and level.radius > 0 for level in levels):
+            raise ValueError("Strength level radii must be finite and positive")
+        object.__setattr__(self, "levels", levels)
+
+    @property
+    def max_reach(self) -> float:
+        return max(level.radius for level in self.levels)
+
+    def stage_at(self, held: float) -> AttackStage:
+        if held >= self.circle_time:
+            return AttackStage.CIRCLE
+        if held >= self.cone_time:
+            return AttackStage.CONE
+        return AttackStage.CHARGING
+
+    def next_stage_at(self, held: float) -> float | None:
+        """Hold time at which the next stage starts, or None once the circle is reached."""
+        if held < self.cone_time:
+            return self.cone_time
+        if held < self.circle_time:
+            return self.circle_time
+        return None
+
+    def level_for(self, mean: float) -> int:
+        """1-based level of a mean strength; below the first bound counts as level 1."""
+        level = 1
+        for number, bound in enumerate(self.levels, start=1):
+            if mean >= bound.min_strength:
+                level = number
+        return level
+
+    def radius_for(self, mean: float) -> float:
+        return self.levels[self.level_for(mean) - 1].radius
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,9 +187,6 @@ UTILITY_WEAPONS = {
 
 
 DEMO_TRACK = Track(((0, 0), (22, 0), (34, 8), (56, 8), (68, 20), (88, 20), (110, 35)))
-BELL = WeaponDefinition("Bell", "bell", 0.8/3, 0.6, 0.9/3, AttackPattern(AttackShape.CIRCLE, 1.0, 4.2))
-LANTERN = WeaponDefinition("Lantern", "lantern", 1.2/3, 0.8, 1.2/3,
-                           AttackPattern(AttackShape.CONE, 1.5, 6.0, 90, 0.5))
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +218,7 @@ class GameConfig:
     force_off: float = 0.1
     press_confirm: float = 0.06
     max_sample_gap: float = 0.25
-    left_weapon: WeaponDefinition = BELL
-    right_weapon: WeaponDefinition = LANTERN
-    cross_color_attacks: bool = True
+    weapon: StagedWeaponDefinition = StagedWeaponDefinition()
 
     def __post_init__(self):
         positions = (self.monster_initial_s, self.cart_initial_s)
@@ -171,10 +248,10 @@ class GameConfig:
             raise ValueError("Ghost spawn bounds are reversed")
         if not 0 < self.force_off < self.force_on <= 1 or self.slow_multiplier > 1:
             raise ValueError("Input thresholds and slow multiplier must be ordered normalized values")
-        if not all(isinstance(weapon, WeaponDefinition) for weapon in (self.left_weapon, self.right_weapon)):
-            raise ValueError("Both hands need weapon definitions")
-        if self.press_confirm > min(self.left_weapon.charge_time, self.right_weapon.charge_time):
-            raise ValueError("Press confirmation must fit within weapon charge time")
+        if not isinstance(self.weapon, StagedWeaponDefinition):
+            raise ValueError("The right hand needs a staged weapon definition")
+        if self.press_confirm > self.weapon.cone_time:
+            raise ValueError("Press confirmation must fit within the weapon's cone time")
 
     def speed_for(self, brain: BrainState) -> float:
         if brain is BrainState.RELAX:
@@ -207,14 +284,34 @@ class Ghost:
 
 @dataclass(frozen=True, slots=True)
 class WeaponSnapshot:
+    """The right hand's weapon. ``held`` and the strength fields are zero/None unless charging."""
+
     phase: WeaponPhase
-    name: str
-    tag: str
-    charge: float
+    stage: AttackStage
+    held: float
+    next_stage_in: float | None
     mean: float | None
+    level: int | None
+    radius: float | None
     cooldown_remaining: float
-    reach: float | None
-    max_reach: float
+    armed: bool
+    definition: StagedWeaponDefinition
+    preview: AttackArea | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AbilitySnapshot:
+    """The left hand. ``kind`` is locked while charging or while its effect runs."""
+
+    phase: WeaponPhase
+    kind: UtilityWeapon
+    locked: bool
+    charge: float
+    min_charge: float
+    cooldown_remaining: float
+    cooldown_total: float
+    active_remaining: float
+    active_total: float
     armed: bool
 
 
@@ -238,15 +335,12 @@ class GameSnapshot:
     chase_gap: float
     progress: float
     ghosts: tuple[Ghost, ...]
-    left_weapon: WeaponSnapshot
-    right_weapon: WeaponSnapshot
+    left: AbilitySnapshot
+    right: WeaponSnapshot
     slow_remaining: float
     elapsed: float
     stats: GameStats
     fog: float = 0.0
-    high_fog_loadout: bool = False
-    boost_charge: float = 0.0
-    shield_charge: float = 0.0
     boost_remaining: float = 0.0
     shield_remaining: float = 0.0
     last_possession_s: float | None = None

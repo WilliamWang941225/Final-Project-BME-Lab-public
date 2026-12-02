@@ -7,9 +7,13 @@ from random import Random
 
 import pygame
 
+from .calibration import CalibrationScreen
 from .geometry import AttackArea, AttackShape, Position, Track
 from .inputs import InputStatus
-from .model import BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, WeaponPhase, WeaponSnapshot
+from .model import (
+    AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, UtilityWeapon,
+    WeaponPhase, WeaponSnapshot,
+)
 
 
 WINDOW_SIZE = (1280, 720)
@@ -37,11 +41,49 @@ FLOOR = ((30, 58, 51), (28, 54, 49), (27, 53, 47), (32, 60, 52), (29, 56, 50))
 HEADER_MODE_WIDTH = 280   # input-source line under the title; the progress label starts at x=333
 BRAIN_GUIDE_WIDTH = 400   # caption under the brain-state buttons, inside the right panel
 
+GHOST = (206, 226, 236)
+BAR_BG = (32, 61, 61)
+DIM_BAR = (110, 132, 128)
+
 MODE_LABELS = {
     BrainState.RELAX: ("1", "Relax"),
     BrainState.FOCUS: ("2", "Focus"),
     BrainState.STROOP: ("3", "Stroop"),
 }
+
+LEFT_CARD = pygame.Rect(22, 548, 300, 132)
+RIGHT_CARD = pygame.Rect(334, 548, 478, 132)
+ABILITY_STYLE = {
+    UtilityWeapon.SHIELD: (("護盾", "Shield"), BLUE),
+    UtilityWeapon.BOOST: (("加速", "Boost"), AMBER),
+}
+STAGES = (AttackStage.CHARGING, AttackStage.CONE, AttackStage.CIRCLE)
+STAGE_COLORS = {AttackStage.CHARGING: (168, 186, 180), AttackStage.CONE: AMBER, AttackStage.CIRCLE: TEAL}
+SHAPE_COLORS = {AttackShape.CONE: AMBER, AttackShape.CIRCLE: TEAL}
+# Strength level bands run from cool to hot; more levels interpolate along these stops.
+LEVEL_RAMP = ((96, 168, 196), (116, 218, 174), (236, 214, 110), (255, 140, 96))
+STROOP_WORDS = (("紅", "RED", (238, 86, 86)), ("綠", "GREEN", (92, 206, 116)),
+                ("藍", "BLUE", (96, 150, 255)), ("黃", "YELLOW", (246, 214, 72)))
+
+
+def mix(a, b, t: float):
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+
+def level_color(index: int, count: int):
+    """Colour of strength level ``index`` (0-based) among ``count`` levels."""
+    if count <= 1:
+        return LEVEL_RAMP[-1]
+    position = index / (count - 1) * (len(LEVEL_RAMP) - 1)
+    low = min(int(position), len(LEVEL_RAMP) - 2)
+    return mix(LEVEL_RAMP[low], LEVEL_RAMP[low + 1], position - low)
+
+
+def stroop_stimulus(index: int) -> tuple[int, int]:
+    """(word, ink) indices into ``STROOP_WORDS``; the ink never matches the word."""
+    word = (index * 7 + 3) % len(STROOP_WORDS)
+    ink = (word + 1 + (index // len(STROOP_WORDS)) % (len(STROOP_WORDS) - 1)) % len(STROOP_WORDS)
+    return word, ink
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,9 +339,8 @@ class GameView:
         pygame.draw.line(self.screen, PURPLE, (x + 14, y - 47), (x + 26, y - 54), 4)
         self._text(self.label("追逐者", "CHASER"), x, y - 109, 15, PURPLE, bold=True, center=True)
 
-    def _ghost(self, x: int, y: int, tag: str, elapsed: float, ghost_id: int):
-        blue = tag == "bell"
-        accent, key = (BLUE, "F") if blue else (AMBER, "J")
+    def _ghost(self, x: int, y: int, elapsed: float, ghost_id: int):
+        accent = GHOST
         zoom = self._actor_zoom()
         bob = round(4 * zoom * sin(4 * elapsed + ghost_id))
         pygame.draw.ellipse(self.screen, (15, 34, 41),
@@ -311,10 +352,6 @@ class GameView:
         pygame.draw.ellipse(self.screen, accent, (x - 16 * zoom, y - 47 * zoom, 32 * zoom, 32 * zoom))
         for dx in (-5, 6):
             pygame.draw.circle(self.screen, INK, (x + round(dx * zoom), y - round(31 * zoom)), round(3 * zoom))
-        label_y = y - round(47 * zoom) - 27
-        pygame.draw.rect(self.screen, INK, (x - 12, label_y, 24, 22), border_radius=6)
-        pygame.draw.rect(self.screen, accent, (x - 12, label_y, 24, 22), width=1, border_radius=6)
-        self._text(key, x, label_y + 2, 15, accent, bold=True, center=True)
 
     def _finish(self, posts: tuple[tuple[int, int], tuple[int, int]]):
         (x1, y1), (x2, y2) = posts
@@ -344,7 +381,7 @@ class GameView:
             x, y = self._project(ghost.pos)
             if self._visible(x, y, round(51 * self._actor_zoom()) + 29):
                 actors.append((y, lambda x=x, y=y, ghost=ghost:
-                               self._ghost(x, y, ghost.tag, snapshot.elapsed, ghost.id)))
+                               self._ghost(x, y, snapshot.elapsed, ghost.id)))
 
         finish = self.track.points[-1]
         fx, fy = self._project(finish)
@@ -370,11 +407,18 @@ class GameView:
 
     def _world_effects(self, snapshot: GameSnapshot):
         self._soft_layer.fill((0, 0, 0, 0))
+        preview = snapshot.right.preview
+        if preview is not None and snapshot.phase is GamePhase.RUNNING:
+            # Where a release would strike now: a faint outline that firms up at the circle.
+            accent = SHAPE_COLORS[preview.shape]
+            points = self._attack_outline(preview)
+            pygame.draw.polygon(self._soft_layer, (*accent, 26), points)
+            pygame.draw.lines(self._soft_layer, (*accent, 120), True, points, 2)
         for effect in self._effects:
             event = effect.event
             life = max(0.0, 1.0 - (snapshot.elapsed - effect.start) / 0.66)
             if event.kind is EventKind.ATTACK:
-                accent = BLUE if event.area.tag == "bell" else AMBER
+                accent = SHAPE_COLORS[event.area.shape]
                 points = self._attack_outline(event.area)
                 pygame.draw.polygon(self._soft_layer, (*accent, round(63 * life)), points)
                 pygame.draw.lines(self._soft_layer, (*accent, round(232 * life)), True, points, 3)
@@ -393,7 +437,7 @@ class GameView:
                 x, y = self._project(event.pos)
                 self._text(self.label("附身減速", "POSSESSED"), x, y - 120 - round(age * 32), 18, PURPLE, bold=True, center=True)
             if event.kind is EventKind.ATTACK:
-                accent = BLUE if event.area.tag == "bell" else AMBER
+                accent = SHAPE_COLORS[event.area.shape]
                 x, y = self._project(event.area.origin)
                 self._text(self.label("\u6e1b\u901f", "SLOWDOWN"), x - 35, y + 30 + round(age * 15), 14, accent, bold=True)
             if event.kind is EventKind.BANISH:
@@ -456,47 +500,181 @@ class GameView:
         pygame.draw.rect(self.screen, (28, 63, 55), (1100, 33, 138, 34), border_radius=17)
         self._text(self.label(*phases[snapshot.phase]), 1169, 40, 16, TEAL, bold=True, center=True)
 
-    def _weapon_card(self, x: int, weapon: WeaponSnapshot, force: float, *, left: bool, keyboard: bool, selected: bool):
-        accent, key, adjust = (BLUE, "F", "Q / E") if left else (AMBER, "J", "U / O")
-        if not selected and weapon.phase not in (WeaponPhase.CHARGING, WeaponPhase.READY):
-            accent = MUTED
-        self._panel(pygame.Rect(x, 548, 389, 132))
-        pygame.draw.rect(self.screen, accent, (x + 15, 562, 37, 32), border_radius=7)
-        self._text(key, x + 33, 565, 21, INK, bold=True, center=True)
-        title = self.label("左手鈴鐺", "Bell · left") if left else self.label("右手提燈", "Lantern · right")
-        self._text(title, x + 63, 561, 22, bold=True)
-        if weapon.phase is WeaponPhase.READY:
-            state = self.label("放開施放", "RELEASE TO CAST")
-        elif weapon.phase is WeaponPhase.COOLDOWN:
-            state = self.label(f"冷卻 {weapon.cooldown_remaining:.1f} 秒", f"COOLDOWN {weapon.cooldown_remaining:.1f}s")
-        elif weapon.phase is WeaponPhase.CHARGING:
-            state = self.label(f"蓄力 {weapon.charge:.0%}", f"CHARGING {weapon.charge:.0%}")
-        elif not weapon.armed:
-            state = self.label("放開以備妥", "RELEASE TO ARM") if keyboard else self.label("放鬆以備妥", "RELAX TO ARM")
-        else:
-            state = self.label("按住蓄力", "HOLD TO CHARGE") if keyboard else self.label("用力蓄力", "FLEX TO CHARGE")
-        self._text(state, x + 16, 602, 16, accent, bold=weapon.phase is WeaponPhase.READY)
-        if keyboard:
-            force_text = self.label(f"力量 {force:.0%}", f"Force {force:.0%}")
-        else:
-            force_text = self.label(f"即時 {force:.0%}", f"Live {force:.0%}")
-            adjust = "EMG"
-        self._text(force_text, x + 270, 564, 17, accent, bold=True)
-        self._text(adjust, x + 314, 605, 14, MUTED)
-        self._bar(pygame.Rect(x + 16, 631, 357, 8), weapon.charge, accent)
-        if weapon.mean is not None:
-            detail = self.label(f"平均力量 {weapon.mean:.0%}   ·   範圍 {weapon.reach:.1f} u",
-                                f"Mean force {weapon.mean:.0%}   ·   Reach {weapon.reach:.1f} u")
-        else:
-            detail = self.label("圓形 · 對應 F 幽靈", "Circle · F ghosts") if left else self.label("扇形 · 對應 J 幽靈", "Cone · J ghosts")
-        self._text(detail, x + 16, 648, 14, MUTED)
+    # ---- HUD: graphical hand cards ------------------------------------------------
+    def _key_badge(self, x: int, y: int, key: str, accent):
+        pygame.draw.rect(self.screen, accent, (x, y, 37, 32), border_radius=7)
+        self._text(key, x + 18, y + 3, 21, INK, bold=True, center=True)
 
-    def _hud(self, snapshot: GameSnapshot, inputs: InputStatus):
+    def _shield_icon(self, cx: int, cy: int, color):
+        outline = [(cx - 11, cy - 12), (cx, cy - 15), (cx + 11, cy - 12), (cx + 10, cy + 2), (cx, cy + 14), (cx - 10, cy + 2)]
+        pygame.draw.polygon(self.screen, color, outline)
+        inner = [(x + (cx - x) * 0.45, y + (cy - y) * 0.45) for x, y in outline]
+        pygame.draw.polygon(self.screen, INK, inner, 2)
+
+    def _boost_icon(self, cx: int, cy: int, color):
+        for dx in (-9, 3):
+            pygame.draw.lines(self.screen, color, False, [(cx + dx - 4, cy - 11), (cx + dx + 6, cy), (cx + dx - 4, cy + 11)], 5)
+
+    def _lock_icon(self, x: int, y: int, color):
+        pygame.draw.arc(self.screen, color, (x + 2, y, 12, 14), 0, pi, 2)
+        pygame.draw.rect(self.screen, color, (x, y + 7, 16, 12), border_radius=3)
+
+    def _stage_icon(self, stage: AttackStage, cx: int, cy: int, size: int, color, *, angle_deg: float = 90.0):
+        if stage is AttackStage.CHARGING:
+            pygame.draw.circle(self.screen, color, (cx, cy), max(3, size // 3))
+        elif stage is AttackStage.CONE:
+            half = radians(angle_deg / 2)
+            apex = (cx, cy + size)
+            arc = [(cx + 2 * size * sin(a), cy + size - 2 * size * cos(a))
+                   for a in (-half + 2 * half * i / 8 for i in range(9))]
+            pygame.draw.polygon(self.screen, color, [apex, *arc])
+        else:
+            pygame.draw.circle(self.screen, color, (cx, cy), size)
+
+    def _cycle_bar(self, rect: pygame.Rect, fill: float, color, *, tick: float | None = None):
+        pygame.draw.rect(self.screen, BAR_BG, rect, border_radius=5)
+        width = round(max(0.0, min(fill, 1.0)) * rect.width)
+        if width:
+            pygame.draw.rect(self.screen, color, (rect.x, rect.y, width, rect.height), border_radius=5)
+        if tick is not None:
+            x = rect.x + round(tick * rect.width)
+            pygame.draw.line(self.screen, TEXT, (x, rect.y - 4), (x, rect.bottom + 3), 2)
+
+    def _ability_card(self, rect: pygame.Rect, ability: AbilitySnapshot, keyboard: bool):
+        """Left hand: one ability named by the brain state (locked while charging or active) and one cycle bar."""
+        title, accent = ABILITY_STYLE[ability.kind]
+        x = rect.x
+        self._panel(rect)
+        busy = ability.phase is WeaponPhase.COOLDOWN and not ability.active_remaining
+        self._key_badge(x + 15, rect.y + 14, "F", mix(accent, PANEL, 0.55) if busy else accent)
+        icon = self._shield_icon if ability.kind is UtilityWeapon.SHIELD else self._boost_icon
+        icon(x + 76, rect.y + 30, accent)
+        name = self.label(*title)
+        self._text(name, x + 100, rect.y + 13, 26, bold=True)
+        if ability.locked:
+            self._lock_icon(x + 108 + self._font(26, True).size(name)[0], rect.y + 21, accent)
+
+        bar = pygame.Rect(x + 16, rect.y + 66, rect.width - 32, 16)
+        if ability.phase is WeaponPhase.CHARGING:
+            self._cycle_bar(bar, ability.charge, accent, tick=ability.min_charge)
+        elif ability.active_remaining > 0 and ability.active_total > 0:
+            self._cycle_bar(bar, ability.active_remaining / ability.active_total, mix(accent, TEXT, 0.25))
+        elif ability.phase is WeaponPhase.COOLDOWN and ability.cooldown_total > 0:
+            self._cycle_bar(bar, ability.cooldown_remaining / ability.cooldown_total, DIM_BAR)
+        else:
+            self._cycle_bar(bar, 0.0, accent, tick=ability.min_charge)
+        if not ability.armed and ability.phase is WeaponPhase.IDLE:
+            text = self.label("放開以備妥", "Release to arm") if keyboard else self.label("放鬆以備妥", "Relax to arm")
+            self._text(text, x + 16, rect.y + 96, 14, MUTED)
+
+    def _timeline(self, rect: pygame.Rect, weapon: WeaponSnapshot, elapsed: float):
+        """Hold time 0..T3 split at T1 / T2; the unfilled part of a segment is the time to the next stage."""
+        d = weapon.definition
+        bounds = (0.0, d.cone_time, d.circle_time, d.full_time)
+        xs = [rect.x + round(rect.width * bound / d.full_time) for bound in bounds]
+        charging = weapon.phase is WeaponPhase.CHARGING
+        filled = min(weapon.held, d.full_time) if charging else 0.0
+        current = STAGES.index(weapon.stage) if charging else -1
+        for i, stage in enumerate(STAGES):
+            segment = pygame.Rect(xs[i], rect.y, xs[i + 1] - xs[i], rect.height)
+            pygame.draw.rect(self.screen, mix(STAGE_COLORS[stage], BAR_BG, 0.78), segment)
+            if filled > bounds[i]:
+                end = rect.x + round(rect.width * min(filled, bounds[i + 1]) / d.full_time)
+                pygame.draw.rect(self.screen, STAGE_COLORS[stage], (xs[i], rect.y, end - xs[i], rect.height))
+        if weapon.phase is WeaponPhase.COOLDOWN and d.cooldown > 0:
+            width = round(rect.width * min(1.0, weapon.cooldown_remaining / d.cooldown))
+            pygame.draw.rect(self.screen, DIM_BAR, (rect.x, rect.y, width, rect.height))
+        if charging and weapon.held >= d.full_time:
+            glow = 0.5 + 0.5 * sin(elapsed * 6)
+            pygame.draw.rect(self.screen, mix(TEAL, TEXT, glow), rect.inflate(6, 6), width=2, border_radius=6)
+        for x in xs[1:3]:
+            pygame.draw.line(self.screen, TEXT, (x, rect.y - 5), (x, rect.bottom + 4), 2)
+
+        for i, stage in enumerate(STAGES):
+            cx, cy = (xs[i] + xs[i + 1]) // 2, rect.bottom + 17
+            reached = i <= current
+            color = STAGE_COLORS[stage] if reached else mix(STAGE_COLORS[stage], PANEL, 0.7)
+            size = 7
+            since = weapon.held - bounds[i]
+            if reached and i and since < 0.25:
+                size += round(4 * (1 - since / 0.25))     # pulse as the stage is reached
+            self._stage_icon(stage, cx, cy, size, color, angle_deg=d.cone_angle_deg)
+            if i == current:
+                pygame.draw.circle(self.screen, color, (cx, cy), 14, 1)
+
+    def _strength_bar(self, rect: pygame.Rect, weapon: WeaponSnapshot, live: float, elapsed: float):
+        """Level bands; the fill is the mean strength, the needle the live force, the bright tick the next level."""
+        levels = weapon.definition.levels
+        count = len(levels)
+        pygame.draw.rect(self.screen, BAR_BG, rect)
+        mean = weapon.mean if weapon.phase is WeaponPhase.CHARGING else None
+        for i, level in enumerate(levels):
+            high = levels[i + 1].min_strength if i + 1 < count else 1.0
+            x0 = rect.x + round(rect.width * level.min_strength)
+            x1 = rect.x + round(rect.width * high)
+            color = level_color(i, count)
+            pygame.draw.rect(self.screen, mix(color, BAR_BG, 0.72), (x0, rect.y, x1 - x0, rect.height))
+            if mean is not None and mean > level.min_strength:
+                end = rect.x + round(rect.width * min(mean, high))
+                pygame.draw.rect(self.screen, color, (x0, rect.y, end - x0, rect.height))
+            if i:
+                pygame.draw.line(self.screen, PANEL, (x0, rect.y), (x0, rect.bottom - 1), 2)
+        if mean is not None and weapon.level is not None and weapon.level < count:
+            target = levels[weapon.level].min_strength
+            x = rect.x + round(rect.width * target)
+            pulse = 0.5 + 0.5 * sin(elapsed * 8)
+            pygame.draw.line(self.screen, mix(level_color(weapon.level, count), TEXT, pulse),
+                             (x, rect.y - 6), (x, rect.bottom + 5), 3)
+        x = rect.x + round(rect.width * max(0.0, min(live, 1.0)))
+        pygame.draw.line(self.screen, TEXT, (x, rect.y - 3), (x, rect.bottom + 2), 2)
+        pygame.draw.polygon(self.screen, TEXT, [(x - 5, rect.y - 9), (x + 5, rect.y - 9), (x, rect.y - 3)])
+
+    def _radar(self, center: tuple[int, int], size: int, weapon: WeaponSnapshot):
+        """One ring per level to scale; the current shape is filled at the current radius."""
+        d = weapon.definition
+        layer = pygame.Surface((2 * size + 8, 2 * size + 8), pygame.SRCALPHA)
+        c = (size + 4, size + 4)
+        charging = weapon.phase is WeaponPhase.CHARGING and weapon.radius is not None
+        if charging and weapon.stage is not AttackStage.CHARGING:
+            color = STAGE_COLORS[weapon.stage]
+            radius = size * weapon.radius / d.max_reach
+            if weapon.stage is AttackStage.CIRCLE:
+                pygame.draw.circle(layer, (*color, 110), c, round(radius))
+            else:
+                half = radians(d.cone_angle_deg / 2)
+                arc = [(c[0] + radius * sin(a), c[1] - radius * cos(a))
+                       for a in (-half + 2 * half * i / 12 for i in range(13))]
+                pygame.draw.polygon(layer, (*color, 120), [c, *arc])
+        for i, level in enumerate(d.levels):                # rings on top so the fill never hides them
+            radius = max(2, round(size * level.radius / d.max_reach))
+            current = charging and i + 1 == weapon.level
+            color = (*level_color(i, len(d.levels)), 230 if current else 70)
+            pygame.draw.circle(layer, color, c, radius, 2 if current else 1)
+        pygame.draw.circle(layer, (*TEXT, 255), c, 3)
+        self.screen.blit(layer, (center[0] - c[0], center[1] - c[1]))
+
+    def _weapon_card(self, rect: pygame.Rect, weapon: WeaponSnapshot, live: float, keyboard: bool, elapsed: float):
+        """Right hand: stage timeline, strength levels and a mini-radar; no status text."""
+        x = rect.x
+        self._panel(rect)
+        cooling = weapon.phase is WeaponPhase.COOLDOWN
+        accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else AMBER
+        self._key_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent)
+        self._text(self.label("武器", "Weapon"), x + 63, rect.y + 13, 26, bold=True)
+        if not weapon.armed and weapon.phase is WeaponPhase.IDLE:
+            text = self.label("放開以備妥", "Release to arm") if keyboard else self.label("放鬆以備妥", "Relax to arm")
+            self._text(text, x + 150, rect.y + 22, 14, MUTED)
+        track = pygame.Rect(x + 18, rect.y + 56, rect.width - 150, 14)
+        self._timeline(track, weapon, elapsed)
+        self._strength_bar(pygame.Rect(track.x, rect.y + 108, track.width, 11), weapon, live, elapsed)
+        self._radar((rect.right - 62, rect.centery + 2), 52, weapon)
+
+    def _hud(self, snapshot: GameSnapshot, inputs: InputStatus, can_calibrate: bool = False):
         self.screen.fill((9, 24, 27), (0, WORLD.bottom, WINDOW_SIZE[0], WINDOW_SIZE[1] - WORLD.bottom))
         pygame.draw.line(self.screen, BORDER, WORLD.bottomleft, WORLD.bottomright, 2)
         keyboard = inputs.force.source.keyboard
-        self._weapon_card(22, snapshot.left_weapon, inputs.left_force, left=True, keyboard=keyboard, selected=not snapshot.high_fog_loadout)
-        self._weapon_card(423, snapshot.right_weapon, inputs.right_force, left=False, keyboard=keyboard, selected=snapshot.high_fog_loadout)
+        self._ability_card(LEFT_CARD, snapshot.left, keyboard)
+        self._weapon_card(RIGHT_CARD, snapshot.right, inputs.right_force, keyboard, snapshot.elapsed)
         self._panel(pygame.Rect(824, 548, 434, 132))
         self._text(self.label("腦波狀態", "Brain state"), 840, 561, 22, bold=True)
         self._text(self.label(f"目標 {snapshot.target_speed:.1f} u/s", f"Target {snapshot.target_speed:.1f} u/s"),
@@ -517,40 +695,44 @@ class GameView:
             mode_guide = self.label(f"附身減速剩餘 {snapshot.slow_remaining:.1f} 秒",
                                     f"Possessed for {snapshot.slow_remaining:.1f} s")
         self._text(mode_guide, 840, 648, 14, PURPLE if snapshot.slow_remaining else MUTED)
-        legend = self.label("Space  開始／暫停／繼續    ·    R  重新開始    ·    H  說明    ·    Esc  離開",
-                            "Space  Start / pause / resume    ·    R  Restart    ·    H  Help    ·    Esc  Quit")
+        calibrate = self.label("    ·    C  校正", "    ·    C  Calibrate") if can_calibrate else ""
+        legend = self.label(f"Space  開始／暫停／繼續    ·    R  重新開始{calibrate}    ·    H  說明    ·    Esc  離開",
+                            f"Space  Start / pause / resume    ·    R  Restart{calibrate}    ·    H  Help    ·    Esc  Quit")
         self._text(legend, 640, 690, 15, MUTED, center=True)
 
-    def _overlay(self, snapshot: GameSnapshot, inputs: InputStatus, help_open: bool, pause_reason: str):
+    def _overlay(self, snapshot: GameSnapshot, inputs: InputStatus, help_open: bool, pause_reason: str,
+                 can_calibrate: bool = False):
         if snapshot.phase is GamePhase.RUNNING and not help_open:
             return
         self._soft_layer.fill((5, 17, 19, 153))
         self.screen.blit(self._soft_layer, (0, 0))
-        self._panel(pygame.Rect(310, 124, 660, 324), (14, 34, 37), radius=19)
+        self._panel(pygame.Rect(270, 124, 740, 324), (14, 34, 37), radius=19)
         pygame.draw.rect(self.screen, TEAL, (602, 146, 76, 4), border_radius=2)
 
         phase = snapshot.phase
+        calibrate = self.label("   ·   C 重新校正", "   ·   C recalibrate") if can_calibrate else ""
         if help_open:
-            title = self.label("鍵盤操作", "Keyboard controls")
+            title = self.label("操作說明", "Controls")
             lines = [
                 self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed."),
                 *self._force_help(inputs),
-                self.label("\u65bd\u653e\u6b66\u5668\u8207\u88ab\u9b3c\u9644\u8eab\u90fd\u6703\u66ab\u6642\u6e1b\u901f", "Casting and ghost contact temporarily slow the cart."),
+                self.label("施放武器與被鬼附身都會暫時減速", "Casting and ghost contact temporarily slow the cart."),
             ]
             prompt = self.label("H  關閉說明", "H  Close help")
         elif phase is GamePhase.WAITING:
             title = self.label("森林礦車逃脫", "Forest Rail Escape")
             lines = [
                 self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."),
-                self.label("按住 F 或 J 蓄力，蓄滿後放開以驅散對應幽靈。", "Charge with F or J, then release to banish matching ghosts."),
-                self.label("1 / 2 / 3 選擇車速   ·   H 查看說明", "1 / 2 / 3 choose cart speed   ·   H opens help"),
+                self.label("右手 J：按越久，扇形 → 圓形；越用力，範圍越大。", "Right hand J: hold longer for cone → circle; push harder for more range."),
+                self.label("左手 F：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand F: a shield in Relax, a boost in Focus / Stroop."),
+                self.label(f"1 / 2 / 3 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 / 3 choose cart speed   ·   H opens help{calibrate}"),
             ]
             prompt = self.label("Space  開始", "Space  Start")
         elif phase is GamePhase.PAUSED:
             title = self.label("遊戲暫停", "Paused")
             lines = [
                 self.label("先放開 F 與 J，再按 Space 繼續。", "Release F and J, then press Space to resume."),
-                self.label("H 查看操作說明   ·   R 重新開始", "H for controls   ·   R to restart"),
+                self.label(f"H 查看操作說明   ·   R 重新開始{calibrate}", f"H for controls   ·   R to restart{calibrate}"),
             ]
             if pause_reason == "focus":
                 lines.insert(0, self.label("遊戲視窗失去焦點。", "The game window lost focus."))
@@ -574,7 +756,7 @@ class GameView:
 
         self._text(title, 640, 164, 39, bold=True, center=True)
         for i, line in enumerate(lines):
-            self._text(line, 640, 230 + i * 31, 18, MUTED, center=True)
+            self._text(line, 640, 226 + i * 31, 18, MUTED, center=True)
         ready = inputs.neutral or help_open or phase in (GamePhase.WON, GamePhase.LOST)
         if not ready:
             prompt = self._blocked_prompt(inputs)
@@ -584,11 +766,13 @@ class GameView:
     def _force_help(self, inputs: InputStatus) -> list[str]:
         if inputs.force.source.keyboard:
             return [
-                self.label("F / J   按住蓄力，蓄滿後放開驅散對應幽靈", "F / J   Hold to charge, then release to banish matching ghosts."),
+                self.label("J   右手武器：按住越久，扇形 → 圓形；放開攻擊", "J   Right-hand weapon: hold for cone → circle, release to strike."),
+                self.label("F   左手：Relax 為護盾，Focus／Stroop 為加速", "F   Left hand: shield in Relax, boost in Focus / Stroop."),
                 self.label("Q / E   調整左手力量       U / O   調整右手力量", "Q / E   Left force down/up       U / O   Right force down/up"),
             ]
         return [
-            self.label("左手／右手用力蓄力，蓄滿後放鬆驅散對應幽靈", "Flex a hand to charge, then relax to banish matching ghosts."),
+            self.label("右手用力：越久由扇形變圓形，平均力量決定範圍", "Right hand: hold for cone → circle; mean strength sets the range."),
+            self.label("左手用力：Relax 為護盾，Focus／Stroop 為加速", "Left hand: shield in Relax, boost in Focus / Stroop."),
             self.label(f"力量來源：{inputs.force.source.name}", f"Strength source: {inputs.force.source.name}"),
         ]
 
@@ -601,8 +785,69 @@ class GameView:
             return self.label("先放鬆雙手", "Relax both hands")
         return self.label("切回遊戲視窗", "Return to the game window")
 
+    # ---- calibration screen ---------------------------------------------------------
+    def _calibration(self, screen: CalibrationScreen):
+        self._soft_layer.fill((5, 17, 19, 200))
+        self.screen.blit(self._soft_layer, (0, 0))
+        panel = pygame.Rect(190, 104, 900, 410)
+        self._panel(panel, (14, 34, 37), radius=19)
+        pygame.draw.rect(self.screen, TEAL, (602, 124, 76, 4), border_radius=2)
+        part = f"{screen.part}/{screen.parts}   " if screen.parts > 1 else ""
+        self._text(f"{part}{self.label(*screen.title)}", 640, 138, 30, bold=True, center=True)
+        for i in range(screen.steps):                       # step pips
+            x = 640 + (i - (screen.steps - 1) / 2) * 22
+            done = i + 1 < screen.step
+            current = i + 1 == screen.step
+            pygame.draw.circle(self.screen, TEAL if done or current else BORDER, (round(x), 186), 6 if current else 4)
+        for i, line in enumerate(screen.lines):
+            self._text(self._fit(self.label(*line), 18, panel.width - 60), 640, 204 + i * 28, 18, TEXT if i == 0 else MUTED,
+                       center=True)
+
+        middle = 330
+        if screen.visual == "fixation":
+            pygame.draw.circle(self.screen, TEXT, (640, middle - 20), 7)
+        elif screen.visual == "stroop":
+            word, ink = stroop_stimulus(screen.stimulus)
+            zh, en, _ = STROOP_WORDS[word]
+            self._text(self.label(zh, en), 640, middle - 62, 64, STROOP_WORDS[ink][2], bold=True, center=True)
+        elif screen.visual == "emg":
+            for i, (name, level) in enumerate(screen.bars):
+                self._calibration_bar(pygame.Rect(400, middle - 52 + i * 40, 520, 18), self.label(*name), level, screen.bands)
+        if screen.countdown is not None:
+            self._text(f"{ceil(screen.countdown)}", 640, middle - 58, 64, AMBER, bold=True, center=True)
+            self._text(self.label("準備…", "Get ready…"), 640, middle + 14, 16, MUTED, center=True)
+        if screen.progress is not None:
+            self._cycle_bar(pygame.Rect(440, middle + 40, 400, 14), screen.progress, TEAL)
+        if screen.message is not None:
+            self._text(self._fit(self.label(*screen.message), 16, panel.width - 60), 640, middle + 64, 16,
+                       AMBER if screen.warning else MUTED, center=True)
+
+        if screen.prompt is not None:
+            pygame.draw.rect(self.screen, TEAL, (493, 434, 294, 44), border_radius=10)
+            self._text(self.label(*screen.prompt), 640, 444, 19, INK, bold=True, center=True)
+        hints = "    ·    ".join(self.label(*hint) for hint in (*screen.hints, ("Esc  離開", "Esc  Quit")))
+        self._text(hints, 640, 488, 15, MUTED, center=True)
+
+    def _calibration_bar(self, rect: pygame.Rect, name: str, level: float, bands: tuple[float, ...]):
+        self._text(name, rect.x - 70, rect.y - 3, 18, TEXT, bold=True)
+        pygame.draw.rect(self.screen, BAR_BG, rect, border_radius=4)
+        count = len(bands)
+        for i, low in enumerate(bands):
+            high = bands[i + 1] if i + 1 < count else 1.0
+            x0, x1 = rect.x + round(rect.width * low), rect.x + round(rect.width * high)
+            pygame.draw.rect(self.screen, mix(level_color(i, count), BAR_BG, 0.7), (x0, rect.y, x1 - x0, rect.height))
+        width = round(rect.width * max(0.0, min(level, 1.0)))
+        if width:
+            reached = sum(level >= low for low in bands)
+            color = level_color(max(0, reached - 1), max(1, count)) if count else TEAL
+            pygame.draw.rect(self.screen, color, (rect.x, rect.y + 3, width, rect.height - 6), border_radius=3)
+        for low in bands:
+            x = rect.x + round(rect.width * low)
+            pygame.draw.line(self.screen, TEXT, (x, rect.y - 4), (x, rect.bottom + 3), 1)
+
     def draw(self, snapshot: GameSnapshot, inputs: InputStatus, events: tuple[GameEvent, ...],
-             *, help_open: bool = False, pause_reason: str = "", demo: bool = False):
+             *, help_open: bool = False, pause_reason: str = "", demo: bool = False,
+             calibration: CalibrationScreen | None = None, can_calibrate: bool = False):
         self.camera = snapshot.cart_pos
         self.pixels_per_unit = PIXELS_PER_UNIT + (MAX_FOG_PIXELS_PER_UNIT - PIXELS_PER_UNIT) * snapshot.fog
         # Restart and start can both arrive before the next draw.
@@ -620,18 +865,10 @@ class GameView:
         self._draw_actors(snapshot)
         self._draw_fog(snapshot, tiles)
         self._world_callouts(snapshot)
-        if snapshot.phase in (GamePhase.WAITING, GamePhase.RUNNING):
-            self._panel(pygame.Rect(22, 479, 390, 38))
-            for x, title, charge, remaining, color in (
-                (36, self.label("加速", "Boost"), snapshot.boost_charge, snapshot.boost_remaining, AMBER),
-                (227, self.label("護盾", "Shield"), snapshot.shield_charge, snapshot.shield_remaining, BLUE),
-            ):
-                key = "D" if x == 36 else "K"
-                amount = f"  {remaining:.1f}s" if remaining else f"  {charge:.0%}" if charge else ""
-                selected = (key == "K") == snapshot.high_fog_loadout
-                accent = color if selected or charge or remaining else MUTED
-                self._text(f"{key}  {title}{amount}", x, 488, 17, accent, bold=True)
-        self._overlay(snapshot, inputs, help_open, pause_reason)
+        if calibration is None:
+            self._overlay(snapshot, inputs, help_open, pause_reason, can_calibrate)
         self._header(snapshot, inputs, demo)
         self.screen.set_clip(None)
-        self._hud(snapshot, inputs)
+        self._hud(snapshot, inputs, can_calibrate)
+        if calibration is not None:
+            self._calibration(calibration)

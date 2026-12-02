@@ -115,7 +115,7 @@ def test_game_charges_from_emg_and_pauses_when_the_cable_is_pulled(app_with):
     reader.left.level = 0.6
     for _ in range(20):
         pump(app)
-    assert app.game.snapshot().left_weapon.phase is WeaponPhase.CHARGING
+    assert app.game.snapshot().left.phase is WeaponPhase.CHARGING
     reader.connected = False
     pump(app)
     assert app.game.snapshot().phase is GamePhase.PAUSED
