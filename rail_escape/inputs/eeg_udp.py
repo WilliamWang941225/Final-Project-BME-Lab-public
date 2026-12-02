@@ -3,8 +3,10 @@
 Run the classifier in another terminal (its own Python 3.11 env for a real
 BrainLink headset, see rail_escape/signal_input/README_eeg.md):
 
-    python rail_escape/signal_input/realtime_focus.py --source brainlink --port <COM> --calibrate 40 --udp 127.0.0.1:9000
+    python rail_escape/signal_input/realtime_focus.py --source brainlink --port <COM> --game-calibrate 40 --udp 127.0.0.1:9000
 
+With ``--game-calibrate`` the relax / focus calibration is driven from the game
+window (``calibration_task``); packets of type "calibration" carry its status.
 The classifier only knows Focus and Relax; ``keyboard.StroopOverrideBrain``
 adds the game's Stroop state on key 3. Standard library only: this module
 must not import pygame.
@@ -38,6 +40,11 @@ class EEGBrainSource(SignalSourceBase):
 
     def status(self) -> SourceStatus:
         return SourceStatus(f"EEG {self.port}", keyboard=False, connected=self._live())
+
+    def calibration_task(self, **_):
+        """Relax / focus recording shown in the game window (realtime_focus.py --game-calibrate)."""
+        from ..calibration import EEGCalibrationTask
+        return EEGCalibrationTask(self.receiver, self.port)
 
     def close(self) -> None:
         self.receiver.close()

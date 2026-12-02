@@ -28,6 +28,8 @@ class Action(Enum):
     RESTART = auto()
     HELP = auto()
     QUIT = auto()
+    SKIP = auto()        # calibration: skip the optional EEG step
+    CALIBRATE = auto()   # run the calibration again (waiting / paused / finished)
 
 
 @dataclass(frozen=True, slots=True)

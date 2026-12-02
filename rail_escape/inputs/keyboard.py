@@ -23,6 +23,8 @@ COMMAND_KEYS = {
     pygame.K_r: Action.RESTART,
     pygame.K_h: Action.HELP,
     pygame.K_ESCAPE: Action.QUIT,
+    pygame.K_s: Action.SKIP,
+    pygame.K_c: Action.CALIBRATE,
 }
 KEYBOARD = SourceStatus("Keyboard", keyboard=True)
 
@@ -140,6 +142,10 @@ class StroopOverrideBrain:
     def reset(self):
         self.stroop = False
         self.inner.reset()
+
+    def calibration_task(self, **options):
+        make = getattr(self.inner, "calibration_task", None)
+        return make(**options) if make is not None else None
 
     def close(self):
         self.inner.close()

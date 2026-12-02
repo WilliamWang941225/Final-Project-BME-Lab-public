@@ -55,7 +55,7 @@
 斷線時 `level` 會停在最後的值，所以使用前一定要先看 `connected`。USB 重新接上後會自動重開序列埠
 （每 0.2 s 試一次）；Arduino 重開機後約 1 s 完成直流校準，資料就會恢復。
 
-遊戲透過 `rail_escape/inputs/emg_serial.py` 使用它（`run_game.py --emg COM5`，開視窗前會在終端機校準）；
+遊戲透過 `rail_escape/inputs/emg_serial.py` 使用它（`run_game.py --emg COM5`）。遊戲版的 4 段校準顯示在遊戲視窗內、開始遊戲前進行（每段按 Space 後 2 秒準備倒數再錄 3 秒，最後用即時力量條確認各力量等級），步驟與 `rest`／`mvc` 的計算和終端機版共用 `emg_calibration.py`；
 獨立示範則用 `emg_bridge.py` 的 `EMGWeaponInput`（內部同樣會建立 `EMGReader` 並校準）。
 
 **注意**：序列埠一次只能被一個程式開啟。執行時請先關閉 Arduino IDE 的 Serial Monitor，也不要同時開其他會連 Arduino 的程式。

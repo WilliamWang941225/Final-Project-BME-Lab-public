@@ -11,32 +11,65 @@ import pygame
 from .inputs import (
     Action, BrainSource, CombinedInput, ForceSource, InputSourceError, create_brain_source, create_force_source,
 )
+from .calibration import CalibrationFlow, CalibrationScreen
 from .inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
-from .model import GameConfig, GameEvent, GamePhase, UtilityWeapon
+from .model import GameConfig, GameEvent, GamePhase
 from .simulation import GameSimulation
 
 
 STEP = 1 / 60
-UTILITY_KEYS = {pygame.K_d: UtilityWeapon.BOOST, pygame.K_k: UtilityWeapon.SHIELD}
 
 
 class GameApp:
     """Advance the core using observed input edges and periodic input samples.
 
     Brain state and hand strengths come from pluggable sources (keyboard mocks
-    by default; EEG / EMG receivers later). Commands always use the keyboard.
+    by default; EEG / EMG receivers). Commands always use the keyboard. A
+    ``calibration`` flow, when given, runs before the game and again on C.
     """
 
     def __init__(self, game: GameSimulation, *, force: ForceSource | None = None,
-                 brain: BrainSource | None = None):
+                 brain: BrainSource | None = None, calibration: CalibrationFlow | None = None):
         self.game = game
         self.input = CombinedInput(KeyboardCommands(), brain or KeyboardBrain(), force or KeyboardForce())
+        self.calibration = calibration if calibration is not None and calibration.available else None
         self.running = True
         self.help_open = False
         self.pause_reason = ""
         self._clock_s = 0.0
         self._last_sample_s = -inf
         self._next_step_s: float | None = None
+
+    @property
+    def calibrating(self) -> bool:
+        return self.calibration is not None and self.calibration.active
+
+    def calibration_screen(self) -> CalibrationScreen | None:
+        return self.calibration.screen(self._clock_s) if self.calibrating else None
+
+    def _advance_calibration(self, events: tuple[pygame.event.Event, ...]) -> tuple[GameEvent, ...]:
+        """Calibration owns the window: only Space / R / S / Esc act; the game does not sample or step."""
+        now = self._clock_s
+        for event in events:
+            if event.type == pygame.QUIT:
+                self.running = False
+                return ()
+            if event.type == pygame.WINDOWFOCUSLOST:
+                self.input.lose_focus()
+            elif event.type == pygame.WINDOWFOCUSGAINED:
+                self.input.gain_focus()
+            action = self.input.handle(event)
+            if action is Action.QUIT:
+                self.running = False
+                return ()
+            if action is Action.SPACE:
+                self.calibration.confirm(now)
+            elif action is Action.RESTART:
+                self.calibration.redo(now)
+            elif action is Action.SKIP:
+                self.calibration.skip(now)
+        self.calibration.update(now)
+        return ()
 
     def _send_sample(self, timestamp: float):
         # SDL may deliver several edges together. Keep their poll-time order
@@ -65,6 +98,8 @@ class GameApp:
     def advance(self, elapsed: float, events: Iterable[pygame.event.Event]) -> tuple[GameEvent, ...]:
         self._clock_s += elapsed
         events = tuple(events)
+        if self.calibrating:
+            return self._advance_calibration(events)
         emitted = []
         focus_lost = any(event.type == pygame.WINDOWFOCUSLOST for event in events)
         stalled = elapsed >= self.game.config.max_sample_gap
@@ -90,11 +125,6 @@ class GameApp:
             elif event.type == pygame.WINDOWFOCUSGAINED:
                 self.input.gain_focus()
 
-            if event.type in (pygame.KEYDOWN, pygame.KEYUP) and event.key in UTILITY_KEYS:
-                if self.input.focused and not (stalled or focus_lost or getattr(event, "repeat", False)):
-                    self.game.set_utility_pressed(UTILITY_KEYS[event.key], event.type == pygame.KEYDOWN)
-                continue
-
             action = self.input.handle(event, focus_lost=focus_lost)
             if action is Action.SAMPLE:
                 self._send_sample(self._clock_s)
@@ -119,6 +149,13 @@ class GameApp:
                 self.help_open = False
                 self.pause_reason = ""
                 emitted.clear()
+            elif action is Action.CALIBRATE and self.calibration is not None and not (focus_lost or stalled):
+                if self.game.snapshot().phase is GamePhase.RUNNING:
+                    emitted.extend(self.game.step(0))
+                    self._suspend("manual")
+                self.help_open = False
+                self.calibration.restart()
+                return tuple(emitted)
             elif action is Action.HELP:
                 self.help_open = not self.help_open
                 if self.help_open and self._next_step_s is not None:
@@ -144,8 +181,8 @@ _DEMO_KEYS = {
     0: [(pygame.KEYDOWN, pygame.K_1), (pygame.KEYUP, pygame.K_1),
         (pygame.KEYDOWN, pygame.K_SPACE), (pygame.KEYUP, pygame.K_SPACE)],
     146: [(pygame.KEYDOWN, pygame.K_f), (pygame.KEYDOWN, pygame.K_j)],
-    280: [(pygame.KEYUP, pygame.K_f)],
-    314: [(pygame.KEYUP, pygame.K_j)],
+    200: [(pygame.KEYUP, pygame.K_f)],        # left hand in Relax: a shield
+    232: [(pygame.KEYUP, pygame.K_j)],        # right hand held ~1.4 s: a circle
 }
 
 
@@ -165,7 +202,10 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
         pygame.key.stop_text_input()
         pygame.key.set_repeat()
         clock = pygame.time.Clock()
-        app = GameApp(GameSimulation(seed=seed), force=force, brain=brain)
+        game = GameSimulation(seed=seed)
+        bands = tuple(level.min_strength for level in game.config.weapon.levels)
+        calibration = CalibrationFlow.from_sources(force, brain, bands=bands)
+        app = GameApp(game, force=force, brain=brain, calibration=calibration)
         view = GameView(screen, app.game.track, seed=seed)
         rendered = 0
         while app.running and (frames is None or rendered < frames):
@@ -177,7 +217,8 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
             if not app.running:
                 break
             view.draw(app.game.snapshot(), app.input.status(), effects,
-                      help_open=app.help_open, pause_reason=app.pause_reason, demo=demo)
+                      help_open=app.help_open, pause_reason=app.pause_reason, demo=demo,
+                      calibration=app.calibration_screen(), can_calibrate=app.calibration is not None)
             pygame.display.flip()
             rendered += 1
         if screenshot is not None:
@@ -216,7 +257,8 @@ def main(argv: list[str] | None = None) -> int:
     brain = None
     try:
         brain = create_brain_source(args.eeg)
-        # Create hardware sources before the window: calibration may use the terminal.
+        # Open hardware sources before the window: a bad port fails here with a CLI error.
+        # Their calibration then runs in the window before the game starts.
         force = create_force_source(args.emg, rest_threshold=GameConfig().force_off)
     except InputSourceError as exc:
         if brain is not None:

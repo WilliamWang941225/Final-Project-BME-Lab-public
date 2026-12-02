@@ -3,8 +3,8 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from enum import Enum
-from math import cos, hypot, isfinite, radians, sin, sqrt
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from math import cos, hypot, isfinite, radians, sin
+from typing import TYPE_CHECKING
 
 from shapely.geometry import LineString, Point
 
@@ -90,10 +90,31 @@ class AttackArea:
     direction: Position
     shape: AttackShape
     reach: float
-    angle_deg: float | None
-    hand: Hand
-    tag: str
-    mean: float
+    angle_deg: float | None = None
+    hand: Hand | None = None
+    mean: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.shape, AttackShape):
+            raise ValueError("Attack area needs a supported shape")
+        if not (isfinite(self.reach) and self.reach > 0):
+            raise ValueError("Attack reach must be finite and positive")
+        if self.shape is AttackShape.CONE and not (self.angle_deg is not None and 0 < self.angle_deg <= 180):
+            raise ValueError("Cone requires a full angle in (0, 180] degrees")
+        if self.shape is AttackShape.CIRCLE and self.angle_deg is not None:
+            raise ValueError("Circular attack has no angle")
+        object.__setattr__(self, "origin", tuple(self.origin))
+        object.__setattr__(self, "direction", unit_vector(*self.direction))
+
+    @classmethod
+    def circle(cls, origin: Position, reach: float, *, direction: Position = (1.0, 0.0),
+               hand: Hand | None = None, mean: float = 1.0) -> AttackArea:
+        return cls(origin, direction, AttackShape.CIRCLE, reach, None, hand, mean)
+
+    @classmethod
+    def cone(cls, origin: Position, direction: Position, reach: float, angle_deg: float, *,
+             hand: Hand | None = None, mean: float = 1.0) -> AttackArea:
+        return cls(origin, direction, AttackShape.CONE, reach, angle_deg, hand, mean)
 
     def intersects_circle(self, center: Position, radius: float) -> bool:
         x = center[0] - self.origin[0]
@@ -112,49 +133,6 @@ class AttackArea:
             return distance <= self.reach + radius + EPSILON
         on_edge = max(0.0, min(self.reach, along * edge_x + lateral * edge_y))
         return hypot(along - on_edge * edge_x, lateral - on_edge * edge_y) <= radius + EPSILON
-
-
-@runtime_checkable
-class AttackStrategy(Protocol):
-    """Build world-space attack areas and describe their maximum reach."""
-
-    @property
-    def max_reach(self) -> float:
-        """Upper bound on the reach across poses and normalized strength means."""
-        ...
-
-    def build_area(self, origin: Position, direction: Position, hand: Hand, tag: str, mean: float) -> AttackArea:
-        ...
-
-
-@dataclass(frozen=True, slots=True)
-class AttackPattern:
-    """Built-in circle and cone strategy with a power-based reach curve."""
-
-    shape: AttackShape
-    min_reach: float
-    max_reach: float
-    angle_deg: float | None = None
-    force_exponent: float = 1.0
-
-    def __post_init__(self):
-        if not isinstance(self.shape, AttackShape):
-            raise ValueError("Attack pattern needs a supported shape")
-        if not all(map(isfinite, (self.min_reach, self.max_reach, self.force_exponent))):
-            raise ValueError("Attack reach and force exponent must be finite")
-        if not 0 < self.min_reach <= self.max_reach or self.force_exponent <= 0:
-            raise ValueError("Attack reach and force exponent must be positive")
-        if self.shape is AttackShape.CONE and not (self.angle_deg is not None and 0 < self.angle_deg <= 180):
-            raise ValueError("Cone requires a full angle in (0, 180] degrees")
-        if self.shape is AttackShape.CIRCLE and self.angle_deg is not None:
-            raise ValueError("Circular attack has no angle")
-
-    def reach_at(self, mean: float) -> float:
-        return self.min_reach + (self.max_reach - self.min_reach) * mean ** self.force_exponent
-
-    def build_area(self, origin: Position, direction: Position, hand: Hand, tag: str, mean: float) -> AttackArea:
-        return AttackArea(tuple(origin), unit_vector(*direction), self.shape, self.reach_at(mean), self.angle_deg,
-                          hand, tag, mean)
 
 
 def sweep_contact(start: Position, end: Position, radius: float) -> bool:

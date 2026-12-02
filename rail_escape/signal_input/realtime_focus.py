@@ -19,11 +19,14 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 
 個人校正 (選用，--calibrate 秒數)：先錄 Relax、再錄 Focus 各 N 秒 (建議 40 秒)，
 程式會訓練一個個人模型，與群體模型各占 50% 混合 (評估結果見 results_focus_relax.txt)。
+搭配遊戲時改用 --game-calibrate 秒數 (需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮，
+遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
 
 範例 (在 repo 根目錄；--model 只寫檔名時，會到這個資料夾找)
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --speed 0
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --game-calibrate 40 --udp 127.0.0.1:9000
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
 """
 import argparse
@@ -44,8 +47,10 @@ from sklearn.preprocessing import StandardScaler
 
 if __package__:                                   # imported as rail_escape.signal_input.realtime_focus
     from . import bci_core as core
+    from . import eeg_game_calibration as game_calib
 else:                                             # python rail_escape/signal_input/realtime_focus.py
     import bci_core as core
+    import eeg_game_calibration as game_calib
 
 HERE = Path(__file__).resolve().parent
 
@@ -313,6 +318,8 @@ def main():
     ap.add_argument("--port", help="brainlink 序列埠，例如 COM5 或 /dev/rfcomm0")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--calibrate", type=float, default=0.0, help="即時個人校正：每個狀態錄幾秒 (建議 40；0=不校正)")
+    ap.add_argument("--game-calibrate", type=float, default=0.0, metavar="SECONDS",
+                    help="由遊戲視窗指揮的個人校正：每個狀態錄幾秒 (建議 40；需要 --udp)")
     ap.add_argument("--calib-relax", help="replay 模式的 Relax 校正檔")
     ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
     ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")
@@ -326,6 +333,10 @@ def main():
     args = ap.parse_args()
     if args.fast:
         args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.5, 0.5
+    if args.game_calibrate > 0 and not args.udp:
+        ap.error("--game-calibrate 需要 --udp (遊戲透過同一個 UDP 通道指揮校正)")
+    if args.game_calibrate > 0 and (args.calibrate > 0 or args.calib_relax or args.calib_focus):
+        ap.error("--game-calibrate 不能和 --calibrate / --calib-relax / --calib-focus 一起用")
 
     bundle = joblib.load(resolve_model(args.model))
     engine = FocusEngine(bundle, hop_seconds=args.hop, ema=args.ema, hi=args.hi, lo=args.lo)
@@ -347,6 +358,14 @@ def main():
     if args.udp:
         host, port = args.udp.rsplit(":", 1)
         udp = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM), (host, int(port)))
+        if args.game_calibrate > 0:
+            # The game replies to this socket's address; bind it now so it can receive.
+            loopback = host in ("127.0.0.1", "localhost")
+            udp[0].bind(("127.0.0.1" if loopback else "", 0))
+            udp[0].setblocking(False)
+
+    def game_calibration():
+        return game_calib.run_game_calibration(source, engine, udp[0], udp[1], args.game_calibrate)
 
     # ---- optional personal calibration
     started = False
@@ -368,10 +387,16 @@ def main():
     if not started:
         source.start()
 
-    print(f"\n即時判斷開始 (第一筆輸出需累積 {engine.window_seconds:.0f} 秒)；Ctrl-C 結束")
     rate_checked = False
     try:
+        if args.game_calibrate > 0:
+            game_calibration()                  # steps shown and driven from the game window
+        print(f"\n即時判斷開始 (第一筆輸出需累積 {engine.window_seconds:.0f} 秒)；Ctrl-C 結束")
         while True:
+            if args.game_calibrate > 0:
+                commands = game_calib.poll_commands(udp[0])
+                if any(cmd["cmd"] == game_calib.CMD_RESTART for cmd in commands):
+                    game_calibration()          # the game asked to recalibrate (key C)
             chunk = source.read()
             if chunk is None:
                 if getattr(source, "error", None):
@@ -398,6 +423,8 @@ def main():
                     udp[0].sendto(json.dumps(r).encode(), udp[1])
     except KeyboardInterrupt:
         pass
+    except RuntimeError as exc:                 # the stream ended during an in-game calibration
+        print(f"\n{exc} {getattr(source, 'error', None) or ''}")
     finally:
         source.stop()
         print("\n結束")
