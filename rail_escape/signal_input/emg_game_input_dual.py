@@ -19,6 +19,11 @@ import numpy as np
 import serial
 import serial.tools.list_ports
 
+if __package__:                                   # imported as rail_escape.signal_input.emg_game_input_dual
+    from .emg_calibration import EMG_STEPS, FLEX_SECONDS, REST_SECONDS, step_value, weak_contrast
+else:                                             # python rail_escape/signal_input/emg_game_input_dual.py
+    from emg_calibration import EMG_STEPS, FLEX_SECONDS, REST_SECONDS, step_value, weak_contrast
+
 
 class Channel:
     """單一通道：正規化 + EMA 平滑 + 遲滯判斷"""
@@ -126,32 +131,29 @@ class EMGReader:
             time.sleep(0.02)
         return np.array(L), np.array(R)
 
-    def calibrate(self, rest_s=3, flex_s=3):
-        """4 段校準：左手放鬆 → 左手用力 → 右手放鬆 → 右手用力（各手只記錄自己的通道）"""
-        input("【校準 1/4】請讓「左手」完全放鬆（右手維持實際遊玩的姿勢），按 Enter 開始...")
-        L, _ = self._collect(rest_s)
-        self.left.rest = float(np.mean(L))
+    def calibrate(self, rest_s=REST_SECONDS, flex_s=FLEX_SECONDS):
+        """終端機版 4 段校準：左手放鬆 → 左手用力 → 右手放鬆 → 右手用力（各手只記錄自己的通道）。
 
-        input("【校準 2/4】請用「左手」盡全力收縮，按 Enter 後持續用力...")
-        L, _ = self._collect(flex_s)
-        self.left.mvc = float(np.percentile(L, 95))   # 95 百分位，避免突波影響
-        self._warn(self.left)
-
-        input("【校準 3/4】請讓「右手」完全放鬆（左手維持實際遊玩的姿勢），按 Enter 開始...")
-        _, R = self._collect(rest_s)
-        self.right.rest = float(np.mean(R))
-
-        input("【校準 4/4】請用「右手」盡全力收縮，按 Enter 後持續用力...")
-        _, R = self._collect(flex_s)
-        self.right.mvc = float(np.percentile(R, 95))
-        self._warn(self.right)
+        遊戲（run_game.py --emg）改在視窗裡校準，見 rail_escape/calibration.py；兩者共用 emg_calibration 的步驟與算法。
+        """
+        for number, step in enumerate(EMG_STEPS, start=1):
+            action = "按 Enter 開始..." if step.kind == "rest" else "按 Enter 後持續用力..."
+            input(f"【校準 {number}/{len(EMG_STEPS)}】{step.zh}，{action}")
+            L, R = self._collect(rest_s if step.kind == "rest" else flex_s)
+            channel = self.left if step.hand == "left" else self.right
+            value = step_value(step, L if step.hand == "left" else R)
+            if step.kind == "rest":
+                channel.rest = value
+            else:
+                channel.mvc = value
+                self._warn(channel)
 
         for ch in (self.left, self.right):
             print(f"{ch.name}：rest={ch.rest:.2f}, mvc={ch.mvc:.2f} (ADC counts RMS)")
 
     @staticmethod
     def _warn(ch):
-        if ch.mvc <= ch.rest * 1.5:
+        if weak_contrast(ch.rest, ch.mvc):
             print(f"警告：{ch.name}用力與放鬆差距太小，請檢查電極接觸或增益")
 
     def close(self):

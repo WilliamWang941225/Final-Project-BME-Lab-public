@@ -38,6 +38,9 @@ class BrainReceiver:
         self.display = 0.5       # 給畫面用的平滑值 (每 frame 向 p_focus 靠近)
         self.t_last = None       # 最後一次收到封包的時間 (time.time())
         self.n_received = 0
+        self.n_predictions = 0   # 判斷結果封包的數量 (不含校正狀態)
+        self.calibration = None  # 最新一筆遊戲內校正狀態 (realtime_focus.py --game-calibrate)，沒有則為 None
+        self.peer = None         # 腦波程式的位址；send() 會回覆到這裡
 
     # ---- status ------------------------------------------------------------
     @property
@@ -60,7 +63,7 @@ class BrainReceiver:
         """讀取所有待處理封包，並更新平滑值。dt = 距上個 frame 的秒數，tau = 平滑時間常數 (秒)。"""
         while True:
             try:
-                data, _ = self.sock.recvfrom(4096)
+                data, addr = self.sock.recvfrom(4096)
             except BlockingIOError:
                 break
             except ConnectionResetError:     # Windows 偶爾會在 UDP 丟這個，忽略
@@ -71,8 +74,15 @@ class BrainReceiver:
                 msg = json.loads(data.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 continue
+            if not isinstance(msg, dict):
+                continue
             self.t_last = time.time()
             self.n_received += 1
+            self.peer = addr
+            if msg.get("type") == "calibration":     # 校正狀態，不是判斷結果
+                self.calibration = msg
+                continue
+            self.n_predictions += 1
             self.valid = bool(msg.get("valid", False))
             if msg.get("p_focus") is not None:
                 self.p_focus = float(msg["p_focus"])
@@ -81,6 +91,16 @@ class BrainReceiver:
         if self.p_focus is not None and dt > 0:
             self.display += (self.p_focus - self.display) * (1.0 - math.exp(-dt / tau))
         return self.state
+
+    def send(self, msg):
+        """回覆一筆 JSON 給腦波程式 (例如遊戲內校正的指令)。還沒收到過封包就回傳 False。"""
+        if self.peer is None:
+            return False
+        try:
+            self.sock.sendto(json.dumps(msg).encode("utf-8"), self.peer)
+        except OSError:
+            return False
+        return True
 
     def close(self):
         self.sock.close()
