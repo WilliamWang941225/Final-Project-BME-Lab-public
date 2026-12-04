@@ -204,7 +204,7 @@ class GameConfig:
     ghost_speed: float = 1.7
     ghost_radius: float = 0.3
     spawn_interval: float | None = 1.8  #3.6
-    max_ghosts: int = 10 #4
+    max_ghosts: int = 0 #4
     spawn_attempts: int = 40
     spawn_track_distance: float = 1.6
     spawn_lateral_max: float = 3.4

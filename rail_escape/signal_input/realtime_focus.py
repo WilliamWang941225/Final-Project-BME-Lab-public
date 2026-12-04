@@ -131,11 +131,11 @@ class FocusEngine:
             p = w * p + (1 - w) * float(self.personal.predict_proba(feat)[0, 1])
         self.p_smooth = p if self.p_smooth is None else self.ema * p + (1 - self.ema) * self.p_smooth
         if self.state is None:
-            self.state = "Focus" if self.p_smooth >= 0.5 else "Relax"
-        elif self.p_smooth >= self.hi:
-            self.state = "Focus"
-        elif self.p_smooth <= self.lo:
+            self.state = "Focus" if self.p_smooth >= 0.8 else "Relax"
+        if self.state == "Focus" and self.p_smooth <= self.hi:
             self.state = "Relax"
+        elif self.state == "Relax" and self.p_smooth >= self.lo:
+            self.state = "Focus"
         return dict(t=t, valid=True, p_raw=p, p_focus=self.p_smooth, state=self.state)
 
 
@@ -324,15 +324,15 @@ def main():
     ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
     ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")
     ap.add_argument("--ema", type=float, default=0.5, help="P(Focus) 的指數平滑係數 (1=不平滑)")
-    ap.add_argument("--hi", type=float, default=0.6)
-    ap.add_argument("--lo", type=float, default=0.4)
+    ap.add_argument("--hi", type=float, default=0.8)
+    ap.add_argument("--lo", type=float, default=0.65)
     ap.add_argument("--fast", action="store_true",
                     help="低延遲模式：每 0.5 秒輸出、不平滑、無遲滯 (等同 --hop 0.5 --ema 1 --hi 0.5 --lo 0.5)；"
                          "狀態可能較容易閃爍")
     ap.add_argument("--udp", help="把每筆結果以 JSON 送到 host:port，例如 127.0.0.1:9000")
     args = ap.parse_args()
     if args.fast:
-        args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.5, 0.5
+        args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.85, 0.65
     if args.game_calibrate > 0 and not args.udp:
         ap.error("--game-calibrate 需要 --udp (遊戲透過同一個 UDP 通道指揮校正)")
     if args.game_calibrate > 0 and (args.calibrate > 0 or args.calib_relax or args.calib_focus):
