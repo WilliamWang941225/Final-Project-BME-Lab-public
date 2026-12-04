@@ -13,7 +13,7 @@ Both hands share press confirmation, arming and cooldown (``_HandMachine``):
 
 ``StagedWeapon`` is the right hand: hold time picks nothing / cone / circle and
 the mean strength picks the radius. ``LeftHandAbility`` is the left hand: the
-brain state at the start of a charge locks shield (Relax) or boost.
+fog selects shield or boost while preserving charge progress.
 """
 
 from collections import deque
@@ -24,13 +24,11 @@ from .model import (
     UTILITY_WEAPONS,
     AbilitySnapshot,
     AttackStage,
-    BrainState,
     GameConfig,
     StagedWeaponDefinition,
     UtilityWeapon,
     WeaponPhase,
     WeaponSnapshot,
-    ability_for,
 )
 
 
@@ -243,48 +241,38 @@ class StagedWeapon(_HandMachine):
 
 
 class LeftHandAbility(_HandMachine):
-    """Left hand: charge time scales a shield (Relax) or a boost (Focus / Stroop).
-
-    The ability is locked when the charge starts, so a brain state that changes
-    mid-charge does not swap or cancel it.
-    """
+    """The current fog-selected ability uses the same charge progress."""
 
     def __init__(self, config: GameConfig):
-        self.kind: UtilityWeapon | None = None
+        self.kind = UtilityWeapon.BOOST
         self.queued: tuple[UtilityWeapon, float] | None = None
         self.cooldown_total = 0.0
-        self._brain = BrainState.FOCUS
         super().__init__(config)
 
     @property
     def definition(self):
-        return UTILITY_WEAPONS[self.kind or ability_for(self._brain)]
-
-    def apply_sample(self, timestamp: float, strength: float, brain: BrainState = BrainState.FOCUS):
-        self._brain = brain
-        super().apply_sample(timestamp, strength)
+        return UTILITY_WEAPONS[self.kind]
 
     def _reset_charge(self):
-        self._start: float | None = None
-        self._held = 0.0
+        self._last_charge_at = 0.0
+        self._progress = 0.0
 
     def _begin_charge(self, timestamp: float):
-        self._start = timestamp
-        self._held = 0.0
-        self.kind = ability_for(self._brain)
+        self._last_charge_at = timestamp
+        self._progress = 0.0
 
     def _accumulate(self, timestamp: float, strength: float):
-        self._held = max(self._held, timestamp - self._start)
+        dt = timestamp - self._last_charge_at
+        self._last_charge_at = timestamp
+        self._progress = min(1.0, self._progress + dt / self.definition.charge_time)
 
     @property
     def charge_progress(self) -> float:
-        if not self.charging or self.kind is None:
-            return 0.0
-        return min(1.0, self._held / UTILITY_WEAPONS[self.kind].charge_time)
+        return self._progress if self.charging else 0.0
 
     def _release(self) -> bool:
         progress = self.charge_progress
-        if progress < UTILITY_WEAPONS[self.kind].min_charge:
+        if progress + EPSILON < self.definition.min_charge:
             return False
         self.queued = (self.kind, progress)
         return True
@@ -302,14 +290,9 @@ class LeftHandAbility(_HandMachine):
             self.cooldown_total = self.cooldown_remaining = UTILITY_WEAPONS[queued[0]].cooldown
         return queued
 
-    def snapshot(self, brain: BrainState, active: tuple[UtilityWeapon, float, float] | None) -> AbilitySnapshot:
+    def snapshot(self, active: tuple[UtilityWeapon, float, float] | None) -> AbilitySnapshot:
         """``active`` is the running effect as (kind, remaining, total), if any."""
-        if self.charging and self.kind is not None:
-            kind, locked = self.kind, True
-        elif active is not None:
-            kind, locked = active[0], True
-        else:
-            kind, locked = ability_for(brain), False
+        kind, locked = (active[0], True) if active is not None else (self.kind, False)
         remaining, total = (active[1], active[2]) if active is not None else (0.0, 0.0)
         return AbilitySnapshot(
             self.phase, kind, locked, self.charge_progress, UTILITY_WEAPONS[kind].min_charge,

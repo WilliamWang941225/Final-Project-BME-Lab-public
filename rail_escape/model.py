@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import Enum
+from math import hypot
 from numbers import Real
 from sys import float_info
 
@@ -50,6 +51,9 @@ class EventKind(str, Enum):
     ATTACK = "attack"
     BANISH = "banish"
     SPAWN = "spawn"
+    BEND_STOP = "bend_stop"
+    CHASER_APPROACH = "chaser_approach"
+    CHASER_HIT = "chaser_hit"
     POSSESSION = "possession"
     DESPAWN = "despawn"
     WON = "won"
@@ -186,7 +190,35 @@ UTILITY_WEAPONS = {
 }
 
 
-DEMO_TRACK = Track(((0, 0), (22, 0), (34, 8), (56, 8), (68, 20), (88, 20), (110, 35)))
+def _rounded_route(points: tuple[Position, ...], trim: float = 3.5) -> Track:
+    route = [points[0]]
+    for previous, corner, following in zip(points, points[1:], points[2:]):
+        in_x, in_y = previous[0] - corner[0], previous[1] - corner[1]
+        out_x, out_y = following[0] - corner[0], following[1] - corner[1]
+        before = trim / hypot(in_x, in_y)
+        after = trim / hypot(out_x, out_y)
+        for i in range(9):
+            t = i / 8
+            a, b = before * (1 - t) ** 2, after * t ** 2
+            route.append((corner[0] + a * in_x + b * out_x, corner[1] + a * in_y + b * out_y))
+    route.append(points[-1])
+    return Track(tuple(route))
+
+
+# The recovery stretch has an intermediate heading, then turns into combat.
+DEMO_THIRD_SECTION_ENTRY = (148, 134)
+DEMO_TRACK = _rounded_route(((0, 0), (53, 0), (99, 6), (106, 100),
+                             DEMO_THIRD_SECTION_ENTRY, (260, 100.8), (266.25, 215.0857142857)), trim=8.0)
+OPENING_DECOY_POS = (100.0, 6.0)
+OPENING_DECOY_S = DEMO_TRACK.project(OPENING_DECOY_POS)
+BEND_STOP_S = DEMO_TRACK.project((100.2, 22))
+
+# Pressure begins at selected turns. The distance between windows lets the
+# player recover and gives the next major change in track direction meaning.
+DEMO_PRESSURE_WINDOWS = (
+    (DEMO_TRACK.project(DEMO_THIRD_SECTION_ENTRY), 44.0, 3),
+    (DEMO_TRACK.project((260, 100.8)), 64.0, 2),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,6 +376,10 @@ class GameSnapshot:
     boost_remaining: float = 0.0
     shield_remaining: float = 0.0
     last_possession_s: float | None = None
+    bend_marker: Position | None = None
+    bend_decoy: Position | None = None
+    bend_stopped: bool = False
+    chaser_staggered: bool = False
 
 
 @dataclass(frozen=True, slots=True)

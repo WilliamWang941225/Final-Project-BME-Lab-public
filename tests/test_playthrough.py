@@ -10,7 +10,7 @@ SHIELD_DISTANCE = 4.0
 
 
 def bot_forces(snapshot) -> tuple[float, float]:
-    """Right: hold to the circle, release once a ghost is inside it. Left: shield up when a ghost is near."""
+    """Right: hold to the circle, release once a ghost is inside it. Left: use the selected ability when a ghost is near."""
     x, y = snapshot.cart_pos
     distances = [hypot(ghost.pos[0] - x, ghost.pos[1] - y) for ghost in snapshot.ghosts]
     nearest = min(distances, default=float("inf"))
@@ -33,23 +33,23 @@ def bot_forces(snapshot) -> tuple[float, float]:
     return left_force, right_force
 
 
-def test_relaxed_player_can_finish_with_the_weapon_and_shield():
+def test_relaxed_player_can_finish_with_the_weapon_and_boost():
     """A legal hold/release player can complete the seeded demo course."""
     game = GameSimulation(seed=7)
     game.apply_input(InputFrame(0.0, BrainState.RELAX, 0.0, 0.0))
     assert game.start()
-    attacks = shields = 0
+    attacks = boosts = 0
     for tick in range(1, 7201):
         snapshot = game.snapshot()
         if snapshot.phase in (GamePhase.WON, GamePhase.LOST):
             break
         game.apply_input(InputFrame(tick / 60, BrainState.RELAX, *bot_forces(snapshot)))
         attacks += sum(event.kind is EventKind.ATTACK for event in game.step(1 / 60))
-        shields += snapshot.shield_remaining == 0 and game.snapshot().shield_remaining > 0
+        boosts += snapshot.boost_remaining == 0 and game.snapshot().boost_remaining > 0
     final = game.snapshot()
     assert final.phase is GamePhase.WON, (final.progress, final.stats, final.chase_gap)
     assert attacks >= 2
-    assert shields >= 1
+    assert boosts >= 1
 
 
 def test_stroop_without_defence_is_caught_and_terminal_world_freezes():

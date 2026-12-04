@@ -3,7 +3,8 @@
 import argparse
 import os
 from collections.abc import Iterable
-from math import nextafter, inf
+from array import array
+from math import nextafter, inf, sin, tau
 from pathlib import Path
 
 import pygame
@@ -13,7 +14,7 @@ from .inputs import (
 )
 from .calibration import CalibrationFlow, CalibrationScreen
 from .inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
-from .model import GameConfig, GameEvent, GamePhase
+from .model import EventKind, GameConfig, GameEvent, GamePhase
 from .simulation import GameSimulation
 
 
@@ -112,8 +113,10 @@ class GameApp:
             # A hardware source stopped delivering data. Never keep running
             # on its last value; resume needs reconnection and rest.
             self._suspend("signal")
-        elif self._next_step_s is not None and self._clock_s > self._last_sample_s:
-            # A poll can observe held keys even when no world step is due.
+        elif (self._next_step_s is not None or self.game.phase is GamePhase.WAITING) and (
+            self._clock_s > self._last_sample_s
+        ):
+            # Sample during preparation as well as during play.
             self._send_sample(self._clock_s)
 
         for event in events:
@@ -181,9 +184,30 @@ _DEMO_KEYS = {
     0: [(pygame.KEYDOWN, pygame.K_1), (pygame.KEYUP, pygame.K_1),
         (pygame.KEYDOWN, pygame.K_SPACE), (pygame.KEYUP, pygame.K_SPACE)],
     146: [(pygame.KEYDOWN, pygame.K_f), (pygame.KEYDOWN, pygame.K_j)],
-    200: [(pygame.KEYUP, pygame.K_f)],        # left hand in Relax: a shield
+    200: [(pygame.KEYUP, pygame.K_f)],        # release the left-hand ability
     232: [(pygame.KEYUP, pygame.K_j)],        # right hand held ~1.4 s: a circle
 }
+
+
+def _bend_sounds() -> dict[EventKind, pygame.mixer.Sound]:
+    rate = 22050
+    try:
+        pygame.mixer.init(frequency=rate, size=-16, channels=1, allowedchanges=0)
+    except pygame.error:
+        return {}
+
+    sounds = {}
+    for kind, frequency, duration in (
+        (EventKind.BEND_STOP, 155, 0.21),
+        (EventKind.CHASER_APPROACH, 55, 0.24),
+        (EventKind.CHASER_HIT, 90, 0.14),
+    ):
+        count = round(rate * duration)
+        samples = array("h", (round(6000 * (1 - i / count) ** 2
+                                     * sin(tau * frequency * (i / rate - 0.4 * (i / rate) ** 2 / duration)))
+                              for i in range(count)))
+        sounds[kind] = pygame.mixer.Sound(buffer=samples.tobytes())
+    return sounds
 
 
 def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool,
@@ -207,6 +231,7 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
         calibration = CalibrationFlow.from_sources(force, brain, bands=bands)
         app = GameApp(game, force=force, brain=brain, calibration=calibration)
         view = GameView(screen, app.game.track, seed=seed)
+        sounds = {} if headless else _bend_sounds()
         rendered = 0
         while app.running and (frames is None or rendered < frames):
             elapsed = STEP if headless else clock.tick(60) / 1000
@@ -216,6 +241,10 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
             effects = app.advance(elapsed, events)
             if not app.running:
                 break
+            for effect in effects:
+                sound = sounds.get(effect.kind)
+                if sound is not None:
+                    sound.play()
             view.draw(app.game.snapshot(), app.input.status(), effects,
                       help_open=app.help_open, pause_reason=app.pause_reason, demo=demo,
                       calibration=app.calibration_screen(), can_calibrate=app.calibration is not None)
