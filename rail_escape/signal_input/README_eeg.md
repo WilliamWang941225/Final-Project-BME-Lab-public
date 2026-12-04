@@ -31,7 +31,7 @@ pip install -r requirements-eeg.txt
 
 連接真實 BrainLink 還需要官方 SDK：從 GitHub 的 `Macrotellect/BrainLinkParser-Python` 下載
 `BrainLinkParser.pyd`（Windows）或 `BrainLinkParser.so`（macOS），**放在和 `realtime_focus.py` 同一個資料夾**。
-SDK 檔不要提交到 Git（`*.pyd`、`*.so` 已在 `.gitignore`）。
+<!-- SDK 檔不要提交到 Git（`*.pyd`、`*.so` 已在 `.gitignore`）。 -->
 
 ### 接頭戴裝置時要另開一個 Python 3.11 環境
 
