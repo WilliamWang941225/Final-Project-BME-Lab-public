@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 from math import hypot
+from random import Random
 from numbers import Real
 from sys import float_info
 
@@ -190,13 +191,18 @@ UTILITY_WEAPONS = {
 }
 
 
-def _rounded_route(points: tuple[Position, ...], trim: float = 3.5) -> Track:
+def _rounded_route(points: tuple[Position, ...], trim: float = 3.5, *,
+                   corner_trims: dict[Position, float] | None = None) -> Track:
+    corner_trims = corner_trims or {}
     route = [points[0]]
     for previous, corner, following in zip(points, points[1:], points[2:]):
         in_x, in_y = previous[0] - corner[0], previous[1] - corner[1]
         out_x, out_y = following[0] - corner[0], following[1] - corner[1]
-        before = trim / hypot(in_x, in_y)
-        after = trim / hypot(out_x, out_y)
+        incoming = hypot(in_x, in_y)
+        outgoing = hypot(out_x, out_y)
+        corner_trim = min(corner_trims.get(corner, trim), 0.24 * min(incoming, outgoing))
+        before = corner_trim / incoming
+        after = corner_trim / outgoing
         for i in range(9):
             t = i / 8
             a, b = before * (1 - t) ** 2, after * t ** 2
@@ -205,19 +211,60 @@ def _rounded_route(points: tuple[Position, ...], trim: float = 3.5) -> Track:
     return Track(tuple(route))
 
 
+def _zigzag_burst(start: Position, end: Position, *, turns: int, offset: float, seed: int, slow_legs: tuple[int, ...], scale: float = 0.78, random = 0.14) -> tuple[Position, ...]:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = hypot(dx, dy)
+    nx, ny = -dy / length, dx / length
+    points = [start]
+    rng = Random(seed)
+    for index in range(1, turns + 1):
+        fraction = (index + rng.uniform(-random, random)) / (turns + 1)
+        amplitude = offset * rng.uniform(0.84, 1.16)
+        lateral = amplitude if index % 2 else -amplitude
+        points.append((start[0] + fraction * dx + lateral * nx,
+                       start[1] + fraction * dy + lateral * ny))
+    points.append(end)
+
+    # Preserve the angle of slow legs and distribute the removed displacement
+    # among the other legs so the burst keeps its original endpoints.
+    legs = [(bx - ax, by - ay) for (ax, ay), (bx, by) in zip(points, points[1:])]
+    reduction = 0.30
+    other_count = len(legs) - len(slow_legs)
+    extra_x = reduction * sum(legs[i][0] for i in slow_legs) / other_count
+    extra_y = reduction * sum(legs[i][1] for i in slow_legs) / other_count
+    shortened = [start]
+    for i, (dx, dy) in enumerate(legs[:-1]):
+        if i in slow_legs:
+            dx, dy = dx * (1 - reduction), dy * (1 - reduction)
+        else:
+            dx, dy = dx + extra_x, dy + extra_y
+        x, y = shortened[-1]
+        shortened.append((x + dx, y + dy))
+    shortened.append(end)
+    # Compress around the midpoint to tighten the burst without moving it along the course.
+    center_x, center_y = (start[0] + end[0]) / 2, (start[1] + end[1]) / 2
+    return tuple((center_x + scale * (x - center_x), center_y + scale * (y - center_y))
+                 for x, y in shortened)
+
+
+WARMUP_BEND = (22.5, 0.30)
+WARMUP_ZIGZAG = _zigzag_burst((34, 0), (45, 0), turns=2, offset=1.0, seed=8, slow_legs=(), scale = 1.0)
+FIRST_ZIGZAG = _zigzag_burst((71, 0.5), (99, 11), turns=5, offset=2.5, seed=12, slow_legs=(1, 3, 5), scale = 0.3, random = 0.5)
+SECOND_ZIGZAG = _zigzag_burst((119.36, 78), (120.63, 95), turns=3, offset=1.8, seed=3, slow_legs=(2,))
 # The recovery stretch has an intermediate heading, then turns into combat.
-DEMO_THIRD_SECTION_ENTRY = (148, 134)
-DEMO_TRACK = _rounded_route(((0, 0), (53, 0), (99, 6), (106, 100),
-                             DEMO_THIRD_SECTION_ENTRY, (260, 100.8), (266.25, 215.0857142857)), trim=8.0)
-OPENING_DECOY_POS = (100.0, 6.0)
+DEMO_THIRD_SECTION_ENTRY = (163, 134)
+DEMO_TRACK = _rounded_route(((0, 0), WARMUP_BEND, *WARMUP_ZIGZAG, *FIRST_ZIGZAG, (114, 6), *SECOND_ZIGZAG, (121, 100),
+                             DEMO_THIRD_SECTION_ENTRY, (275, 100.8), (281.25, 215.0857142857)),
+                            trim=8.0, corner_trims=dict.fromkeys(FIRST_ZIGZAG[1:-1] + SECOND_ZIGZAG[1:-1], 0.35))
+OPENING_DECOY_POS = (115.0, 6.0)
 OPENING_DECOY_S = DEMO_TRACK.project(OPENING_DECOY_POS)
-BEND_STOP_S = DEMO_TRACK.project((100.2, 22))
+BEND_STOP_S = DEMO_TRACK.project((115.2, 22))
 
 # Pressure begins at selected turns. The distance between windows lets the
 # player recover and gives the next major change in track direction meaning.
 DEMO_PRESSURE_WINDOWS = (
     (DEMO_TRACK.project(DEMO_THIRD_SECTION_ENTRY), 44.0, 3),
-    (DEMO_TRACK.project((260, 100.8)), 64.0, 2),
+    (DEMO_TRACK.project((275, 100.8)), 64.0, 2),
 )
 
 
