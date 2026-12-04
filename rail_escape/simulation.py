@@ -1,16 +1,37 @@
 from dataclasses import replace
-from math import hypot, inf, sqrt
+from math import dist, hypot, inf
 from random import Random
 
 from .geometry import EPSILON, AttackArea, Position, sweep_contact
 from .model import (
-    BEND_STOP_S,
+    DEMO_FOURTH_SECTION_S,
     DEMO_PRESSURE_WINDOWS,
+    DEMO_SECTION_BOUNDARIES,
+    DEMO_STATION_S,
     DEMO_TRACK,
+    GHOST_SPEED_MULTIPLIER_RANGE,
     GHOST_TAG,
+    INTERCEPT_GHOST_EVERY,
     OPENING_DECOY_POS,
     OPENING_DECOY_S,
+    PREPARATION_FOG_MIN,
+    PREPARATION_FOG_RATE,
+    SLOW_GHOST_CLOSE_CONTACT_MARGIN,
+    SLOW_GHOST_CLOSE_SPAWN_CHANCE,
+    SLOW_GHOST_CONTACT_CLEARANCE,
+    SLOW_GHOST_LATERAL_OFFSETS,
+    SLOW_GHOST_LATERAL_RANGE,
+    SLOW_GHOST_LEAD_RANGE,
+    SLOW_GHOST_MIN_SPAWN_INTERVAL,
+    SLOW_GHOST_MIN_TRACK_DISTANCE,
+    SLOW_GHOST_PROJECTED_AHEAD,
+    SLOW_GHOST_SECTION_MARGIN,
+    SLOW_GHOST_SPACING,
+    SLOW_GHOST_MIN_SPEED_MULTIPLIER,
+    SLOW_GHOST_STATION_CLEARANCE,
+    SLOW_GHOST_TAG,
     UTILITY_WEAPONS,
+    WARMUP_GHOST_POINTS,
     AttackStage,
     BrainState,
     EventKind,
@@ -22,36 +43,17 @@ from .model import (
     Ghost,
     Hand,
     InputFrame,
+    StationStop,
     UtilityWeapon,
     WeaponPhase,
     finite_number,
+    resolve_fog,
+    running_fog_delta,
 )
 from .weapons import LeftHandAbility, StagedWeapon
 
 
-PREPARATION_FOG_MIN = 0.00
-PREPARATION_FOG_MAX = 0.70
-POSSESSION_FOG_GAIN = 0.1
-POSSESSION_FOG_DURATION = 3
-FOG_RATE = {BrainState.RELAX: -0.30, BrainState.FOCUS: 0.18, BrainState.STROOP: 0.0}
-
-PREPARATION_FOG_RATE = {BrainState.RELAX: -0.65, BrainState.FOCUS: 0.45, BrainState.STROOP: 0.0}
-
-
-HIGH_FOG_THRESHOLD = 0.60
-LOW_FOG_THRESHOLD = 0.45
 ATTACK_SLOW_DELAY = 0.15
-WARMUP_GHOST_POINTS = (28.0, 76.0)
-BEND_MARKER_DISTANCE = 9.0
-BEND_WARNING_DISTANCE = 6.0
-BEND_BRAKE_ACCEL = 2.0
-BEND_CRAWL_SPEED = 1.0
-BEND_SECOND_GHOST_DELAY = 0.7
-BEND_MIN_STOP = 1.5
-BEND_MAX_STOP = 2.25
-CHASER_HIT_RADIUS = 0.5
-CHASER_KNOCKBACK = 1.5
-CHASER_STAGGER_TIME = 0.65
 
 
 class GameSimulation:
@@ -78,12 +80,18 @@ class GameSimulation:
         self._monster_s = self.config.monster_initial_s
         self._speed = self.config.v_focus
         self._elapsed = 0.0
-        self._bend_pending = self.track == DEMO_TRACK and self._cart_s < BEND_STOP_S
-        self._warmup_points = [s for s in WARMUP_GHOST_POINTS if self._bend_pending and self._cart_s < s]
-        self._pressure_window: tuple[float, float, int] | None = None
-        self._bend_started: float | None = None
-        self._bend_spawned = 0
-        self._bend_uncleared: set[int] = set()
+        self._station = StationStop(self.track == DEMO_TRACK and self._cart_s < DEMO_STATION_S)
+        self._warmup_points = [s for s in WARMUP_GHOST_POINTS if self.track == DEMO_TRACK and self._cart_s < s]
+        self._slow_ghost_points = []
+        if self.track == DEMO_TRACK:
+            self._slow_ghost_points = [
+                start + offset
+                for start, end in zip(DEMO_SECTION_BOUNDARIES, DEMO_SECTION_BOUNDARIES[1:])
+                for offset in range(SLOW_GHOST_SECTION_MARGIN, int(end - start) - SLOW_GHOST_SECTION_MARGIN, SLOW_GHOST_SPACING)
+                if start + offset > self._cart_s
+                and abs(start + offset - DEMO_STATION_S) > SLOW_GHOST_STATION_CLEARANCE
+            ]
+        self._pressure_window: tuple[float, float, float] | None = None
         self._chaser_stagger_until = 0.0
         self._last_possession_s: float | None = None
         self._fog = PREPARATION_FOG_MIN
@@ -96,9 +104,12 @@ class GameSimulation:
         self._boost_speed = self._shield_radius = 0.0
         self._ghosts: dict[int, Ghost] = {}
         self._next_ghost_id = 1
+        self._slow_ghosts_since_intercept = 0
         self._next_spawn = self.config.spawn_interval
         self._rng = Random(self.seed)
         self._ghost_speed_rng = Random(f"ghost-speed:{self.seed}")
+        self._slow_ghost_rng = Random(f"slow-ghost:{self.seed}")
+        self._next_slow_spawn = 0.0
         self._stats = GameStats()
         self._left = LeftHandAbility(self.config)
         self._right = StagedWeapon(self.config.weapon, self.config)
@@ -174,8 +185,6 @@ class GameSimulation:
         self._next_ghost_id = max(self._next_ghost_id, ghost.id + 1)
 
     def _target_speed(self) -> float:
-        if self._bend_started is not None:
-            return 0.0
         target = self.config.speed_for(self._brain)
         if self._elapsed < self._boost_until:
             target += self._boost_speed
@@ -185,10 +194,7 @@ class GameSimulation:
             target *= 0.55
         if self._slow_remaining > 0:
             target *= self.config.slow_multiplier
-        if self._bend_pending:
-            remaining = max(0.0, BEND_STOP_S - self._cart_s)
-            target = min(target, sqrt(BEND_CRAWL_SPEED ** 2 + 2 * BEND_BRAKE_ACCEL * remaining))
-        return target
+        return min(target, self._station.speed_limit(self._cart_s, self._elapsed))
 
     def _active_effect(self) -> tuple[UtilityWeapon, float, float] | None:
         if self._elapsed < self._shield_until:
@@ -221,12 +227,7 @@ class GameSimulation:
             boost_remaining=max(0.0, self._boost_until - self._elapsed),
             shield_remaining=max(0.0, self._shield_until - self._elapsed),
             last_possession_s=self._last_possession_s,
-            bend_marker=(self.track.position_at(BEND_STOP_S)
-                         if self._bend_started is not None or (
-                             self._bend_pending and BEND_STOP_S - self._cart_s <= BEND_MARKER_DISTANCE
-                         ) else None),
             bend_decoy=self._visible_decoy(),
-            bend_stopped=self._bend_started is not None,
             chaser_staggered=self._elapsed < self._chaser_stagger_until,
         )
 
@@ -246,7 +247,6 @@ class GameSimulation:
 
         remaining = dt
         while remaining > 0 and self._phase is GamePhase.RUNNING:
-            self._update_bend_wave(events)
             travel_time = self._advance_world(remaining, events)
             if travel_time <= 0:
                 break
@@ -254,71 +254,92 @@ class GameSimulation:
         return tuple(events)
 
     def _visible_decoy(self) -> Position | None:
-        if self._bend_warning:
-            return self.track.position_at(BEND_STOP_S)
         if self.track == DEMO_TRACK and OPENING_DECOY_S - 7.0 <= self._cart_s < OPENING_DECOY_S + 1.5:
             return OPENING_DECOY_POS
         return None
 
-    @property
-    def _bend_warning(self) -> bool:
-        return self._bend_pending and BEND_STOP_S - self._cart_s <= BEND_WARNING_DISTANCE
-
-    def _update_bend_wave(self, events: list[GameEvent]) -> None:
+    def _spawn_warmup_ghosts(self, events: list[GameEvent]) -> None:
         while self._warmup_points and self._cart_s >= self._warmup_points[0] - EPSILON:
-            launch = self._warmup_points.pop(0)
-            x, y = self.track.position_at(launch)
-            dx, dy = self.track.tangent_at(launch)
-            lateral = 1.8 if launch == WARMUP_GHOST_POINTS[0] else -2.2
-            ghost = Ghost(self._next_ghost_id, GHOST_TAG,
-                          (x + 4.0 * dx - lateral * dy, y + 4.0 * dy + lateral * dx),
-                          self.config.ghost_radius, speed=0.8)
-            self.add_ghost(ghost)
-            events.append(GameEvent(EventKind.SPAWN, ghost_id=ghost.id, pos=ghost.pos))
+            self._warmup_points.pop(0)
+            self._spawn_course_ghost(events)
 
-        if self._bend_pending and self._cart_s >= BEND_STOP_S - EPSILON:
-            self._cart_s = BEND_STOP_S
-            self._speed = 0.0
-            self._bend_pending = False
-            self._bend_started = self._elapsed
-            events.append(GameEvent(EventKind.BEND_STOP, pos=self.track.position_at(BEND_STOP_S)))
+    def _spawn_trackside_ghosts(self, events: list[GameEvent]) -> None:
+        while self._slow_ghost_points and self._slow_ghost_points[0] <= self._cart_s + EPSILON:
+            self._slow_ghost_points.pop(0)
+            self._spawn_course_ghost(events)
 
-        if self._bend_started is None:
+    def _spawn_course_ghost(self, events: list[GameEvent]) -> None:
+        slots = self.config.max_ghosts - len(self._ghosts)
+        if slots <= 0:
             return
-        age = self._elapsed - self._bend_started
-        if self._bend_spawned == 0:
-            self._spawn_bend_ghost(1, events)
-        if self._bend_spawned == 1 and age + EPSILON >= BEND_SECOND_GHOST_DELAY:
-            self._spawn_bend_ghost(-1, events)
-            events.append(GameEvent(EventKind.CHASER_APPROACH, pos=self.track.position_at(self._monster_s)))
-        if age + EPSILON >= BEND_MAX_STOP or (age + EPSILON >= BEND_MIN_STOP and not self._bend_uncleared):
-            self._bend_started = None
+        station_stop = self._station.dwell_remaining(self._elapsed) > 0
+        slow_per_intercept = INTERCEPT_GHOST_EVERY - 1
+        if station_stop or self._slow_ghosts_since_intercept >= slow_per_intercept:
+            ghost = self._spawn_one()
+            if ghost is not None:
+                self.add_ghost(ghost)
+                if not station_stop:
+                    self._slow_ghosts_since_intercept -= slow_per_intercept
+                events.append(GameEvent(EventKind.SPAWN, ghost_id=ghost.id, pos=ghost.pos))
+            return
 
-    def _spawn_bend_ghost(self, side: int, events: list[GameEvent]) -> None:
-        x, y = self.track.position_at(BEND_STOP_S)
-        dx, dy = self.track.tangent_at(BEND_STOP_S)
-        lateral = side * 2.2
-        ahead = 2.1 if side > 0 else 0.7
-        ghost = Ghost(self._next_ghost_id, GHOST_TAG,
-                      (x + ahead * dx - lateral * dy, y + ahead * dy + lateral * dx),
-                      self.config.ghost_radius, speed=1.05)
+        if self._elapsed + EPSILON < self._next_slow_spawn:
+            return
+        slow_count = sum(ghost.tag == SLOW_GHOST_TAG for ghost in self._ghosts.values())
+        if slow_count >= self.config.max_slow_ghosts:
+            return
+        ghost = self._spawn_slow_ghost()
+        if ghost is None:
+            return
         self.add_ghost(ghost)
-        self._bend_spawned += 1
-        self._bend_uncleared.add(ghost.id)
+        self._next_slow_spawn = self._elapsed + SLOW_GHOST_MIN_SPAWN_INTERVAL
+        self._slow_ghosts_since_intercept += 1
         events.append(GameEvent(EventKind.SPAWN, ghost_id=ghost.id, pos=ghost.pos))
 
+    def _spawn_slow_ghost(self) -> Ghost | None:
+        cart_pos = self.track.position_at(self._cart_s)
+        min_separation = self.config.ghost_spawn_min_separation
+        lead_min, lead_max = SLOW_GHOST_LEAD_RANGE
+        lead_max = min(lead_max, self.track.length - self._cart_s - EPSILON)
+        if lead_max < lead_min:
+            return None
+        side = -1 if self._next_ghost_id % 2 else 1
+        min_ahead, max_ahead = SLOW_GHOST_PROJECTED_AHEAD
+        contact_radius = self.config.cart_radius + self.config.ghost_radius
+        min_distance = max(SLOW_GHOST_MIN_TRACK_DISTANCE, contact_radius + SLOW_GHOST_CONTACT_CLEARANCE)
+        preferred = self._slow_ghost_rng.uniform(*SLOW_GHOST_LATERAL_RANGE)
+        candidates = [(offset, min_distance) for offset in (preferred, -preferred, *SLOW_GHOST_LATERAL_OFFSETS)]
+        if self._slow_ghost_rng.random() < SLOW_GHOST_CLOSE_SPAWN_CHANCE:
+            low, high = SLOW_GHOST_CLOSE_CONTACT_MARGIN
+            close_offset = contact_radius + self._slow_ghost_rng.uniform(low, high)
+            close_min = contact_radius + low
+            candidates = [(close_offset, close_min), (-close_offset, close_min), *candidates]
+        for _ in range(self.config.spawn_attempts):
+            s = self._cart_s + self._slow_ghost_rng.uniform(lead_min, lead_max)
+            x, y = self.track.position_at(s)
+            dx, dy = self.track.tangent_at(s)
+            for offset, clearance in candidates:
+                lateral = offset * side
+                pos = (x - lateral * dy, y + lateral * dx)
+                if dist(pos, cart_pos) < min_separation:
+                    continue
+                projected = self.track.project(pos)
+                if not self._cart_s + min_ahead <= projected <= self._cart_s + max_ahead:
+                    continue
+                if self.track.distance(pos) < clearance:
+                    continue
+                maximum = self.config.ghost_speed * GHOST_SPEED_MULTIPLIER_RANGE[1]
+                minimum = min(maximum, self.config.slow_ghost_speed * SLOW_GHOST_MIN_SPEED_MULTIPLIER)
+                speed = self._slow_ghost_rng.uniform(minimum, maximum)
+                return Ghost(self._next_ghost_id, SLOW_GHOST_TAG, pos, self.config.ghost_radius, speed=speed)
+        return None
+
     def _advance_world(self, dt: float, events: list[GameEvent]) -> float:
-        if self._bend_started is not None:
-            age = self._elapsed - self._bend_started
-            if self._bend_spawned < 2:
-                until = BEND_SECOND_GHOST_DELAY
-            elif not self._bend_uncleared and age + EPSILON < BEND_MIN_STOP:
-                until = BEND_MIN_STOP
-            else:
-                until = BEND_MAX_STOP
-            dt = min(dt, until - age)
         if self._elapsed < self._chaser_stagger_until:
             dt = min(dt, self._chaser_stagger_until - self._elapsed)
+        dwell_remaining = self._station.dwell_remaining(self._elapsed)
+        if dwell_remaining > 0:
+            dt = min(dt, dwell_remaining)
         initial_s = self._cart_s
         travel_time = self._advance_rail(dt)
         self._right.advance_cooldown(travel_time)
@@ -339,52 +360,46 @@ class GameSimulation:
         self._pending_attack_slows = pending
         self._move_ghosts(initial_s, self._cart_s, travel_time, events)
         if not self._finish_if_needed(events):
-            self._update_bend_wave(events)
+            self._spawn_warmup_ghosts(events)
             self._despawn_ghosts(events)
             self._spawn_if_due(events)
+            self._spawn_trackside_ghosts(events)
         return travel_time
 
     def _advance_fog(self, dt: float) -> None:
-        gap = self._cart_s - self._monster_s
-        pressure = max(0.0, min(1.0, (12.0 - gap) / 9.0))
-        rate = FOG_RATE[self._brain] + 0.12 * pressure
-        possession_gain = 0.0
-        if self._last_possession_s is not None:
-            effect_end = self._last_possession_s + POSSESSION_FOG_DURATION
-            step_start = self._elapsed - dt
-            active_time = max(
-                0.0, min(self._elapsed, effect_end) - max(step_start, self._last_possession_s)
-            )
-            possession_gain = active_time * POSSESSION_FOG_GAIN / POSSESSION_FOG_DURATION
-
-        self._change_fog(rate * dt + possession_gain)
+        delta = running_fog_delta(
+            self._brain, self._cart_s - self._monster_s, self._elapsed, dt, self._last_possession_s,
+            self.track == DEMO_TRACK and self._cart_s >= DEMO_FOURTH_SECTION_S,
+        )
+        self._change_fog(delta)
 
     def _change_fog(self, delta: float) -> None:
-        low, high = (PREPARATION_FOG_MIN, PREPARATION_FOG_MAX) if self.phase is GamePhase.WAITING else (0.0, 1.0)
-        self._fog = max(low, min(high, self._fog + delta))
-        if self._fog >= HIGH_FOG_THRESHOLD:
-            self._left.kind = UtilityWeapon.SHIELD
-        elif self._fog <= LOW_FOG_THRESHOLD:
-            self._left.kind = UtilityWeapon.BOOST
+        self._fog, self._left.kind = resolve_fog(self._fog, delta, self.phase, self._left.kind)
 
     def _advance_rail(self, dt: float) -> float:
         # A fixed step first updates velocity within the acceleration limit,
         # then sweeps both track positions at their step velocities.
         target = self._target_speed()
-        limit = self.config.cart_accel * dt
+        accel = self._station.acceleration(
+            self.config.cart_accel, self._cart_s, self._elapsed, self._speed, target,
+        )
+        limit = accel * dt
         change = max(-limit, min(target - self._speed, limit))
         self._speed += change
         finish_time = (self.track.length - self._cart_s) / self._speed if self._speed > 0 else inf
-        if self._bend_pending and self._speed > 0:
-            finish_time = min(finish_time, (BEND_STOP_S - self._cart_s) / self._speed)
         monster_speed = 0.0 if self._elapsed < self._chaser_stagger_until else self.config.monster_speed
         closing_speed = monster_speed - self._speed
         gap = self._cart_s - self._monster_s
         shielded = self._elapsed < self._shield_until
         catch_time = (gap - self.config.catch_distance) / closing_speed if closing_speed > 0 and not shielded else inf
-        travel_time = min(dt, finish_time, catch_time)
+        station_time = self._station.time_to_arrive(self._cart_s, self._speed)
+        travel_time = min(dt, finish_time, catch_time, station_time)
         self._cart_s = min(self.track.length, self._cart_s + self._speed * travel_time)
         self._monster_s = min(self.track.length, self._monster_s + monster_speed * travel_time)
+        if station_time <= travel_time:
+            self._cart_s = DEMO_STATION_S
+            self._speed = 0.0
+            self._station.arrive(self._elapsed + travel_time)
         if shielded:
             self._monster_s = min(self._monster_s, self._cart_s - self.config.catch_distance - 1e-6)
         return travel_time
@@ -413,19 +428,18 @@ class GameSimulation:
             hit_ids = sorted(ghost.id for ghost in self._ghosts.values()
                              if area.intersects_circle(ghost.pos, ghost.hit_radius))
             monster_pos = self.track.position_at(self._monster_s)
-            monster_hit = area.intersects_circle(monster_pos, CHASER_HIT_RADIUS)
+            monster_hit = area.intersects_circle(monster_pos, self.config.chaser_hit_radius)
             impact = target.pos if target else (monster_pos if monster_hit else origin)
             events.append(GameEvent(EventKind.ATTACK, area, target.id if target else None, impact))
             if monster_hit:
-                self._monster_s = max(0.0, self._monster_s - CHASER_KNOCKBACK)
-                self._chaser_stagger_until = self._elapsed + CHASER_STAGGER_TIME
+                self._monster_s = max(0.0, self._monster_s - self.config.chaser_knockback)
+                self._chaser_stagger_until = self._elapsed + self.config.chaser_stagger_time
                 events.append(GameEvent(EventKind.CHASER_HIT, pos=monster_pos))
             recoil = self.config.weapon.recoil
             if recoil > 0:
                 slow_start = self._elapsed + ATTACK_SLOW_DELAY
                 self._pending_attack_slows.append((slow_start, slow_start + recoil))
             for ghost_id in hit_ids:
-                self._bend_uncleared.discard(ghost_id)
                 ghost = self._ghosts.pop(ghost_id)
                 events.append(GameEvent(EventKind.BANISH, ghost_id=ghost_id, pos=ghost.pos))
             self._stats = replace(self._stats, shots=self._stats.shots + 1,
@@ -466,7 +480,7 @@ class GameSimulation:
         x, y = self.track.position_at(self._monster_s)
         dx, dy = x - origin[0], y - origin[1]
         distance = hypot(dx, dy)
-        if 0 < distance <= radius + CHASER_HIT_RADIUS:
+        if 0 < distance <= radius + self.config.chaser_hit_radius:
             tangent = (dx / distance, dy / distance)
         return AttackArea.cone(origin, tangent, radius, weapon.cone_angle_deg, hand=Hand.RIGHT, mean=mean), None
 
@@ -488,7 +502,6 @@ class GameSimulation:
             protection = self._shield_radius if shielded else 0.0
             if self._touches_ghost(path, ghost, (dx, dy), move_time_fraction, protection):
                 if shielded:
-                    self._bend_uncleared.discard(ghost.id)
                     del self._ghosts[ghost.id]
                     events.append(GameEvent(EventKind.BANISH, ghost_id=ghost.id, pos=ghost.pos))
                     self._stats = replace(self._stats, banished=self._stats.banished + 1)
@@ -553,6 +566,9 @@ class GameSimulation:
         intervals = 1 + int(max(0.0, self._elapsed + EPSILON - self._next_spawn) / interval)
         self._next_spawn += intervals * interval
         for _ in range(min(intervals, self.config.max_ghosts - len(self._ghosts))):
+            if self.track == DEMO_TRACK:
+                self._spawn_course_ghost(events)
+                continue
             ghost = self._spawn_one()
             if ghost is not None:
                 self.add_ghost(ghost)
@@ -564,11 +580,9 @@ class GameSimulation:
         if max_ahead < config.spawn_ahead_min:
             return None
 
-        cart_x, cart_y = self.track.position_at(self._cart_s)
-        speed = config.ghost_speed * self._ghost_speed_rng.uniform(0.75, 1.5)
-        approach_speed = max(config.v_relax, config.v_focus, config.v_stroop) + speed
-        # A spawn must leave time to react and charge the quickest attack (the cone).
-        min_contact = approach_speed * (config.weapon.cone_time + config.reaction_time)
+        cart_pos = self.track.position_at(self._cart_s)
+        speed = config.ghost_speed * self._ghost_speed_rng.uniform(*GHOST_SPEED_MULTIPLIER_RANGE)
+        min_separation = config.ghost_spawn_min_separation
         for _ in range(config.spawn_attempts):
             s = self._cart_s + self._rng.uniform(config.spawn_ahead_min, max_ahead)
             lateral = self._rng.uniform(config.spawn_track_distance, config.spawn_lateral_max)
@@ -578,8 +592,7 @@ class GameSimulation:
             pos = (x - dy * lateral, y + dx * lateral)
             if self.track.distance(pos) + EPSILON < config.spawn_track_distance:
                 continue
-            before_contact = hypot(pos[0] - cart_x, pos[1] - cart_y) - config.cart_radius - config.ghost_radius
-            if before_contact < min_contact:
+            if dist(pos, cart_pos) < min_separation:
                 continue
             # A lateral offset near a bend can project to a different rail segment.
             projected_s = self.track.project(pos)
