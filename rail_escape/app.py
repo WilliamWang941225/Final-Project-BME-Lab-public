@@ -2,7 +2,7 @@
 
 import argparse
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from array import array
 from math import nextafter, inf, sin, tau
 from pathlib import Path
@@ -30,10 +30,12 @@ class GameApp:
     """
 
     def __init__(self, game: GameSimulation, *, force: ForceSource | None = None,
-                 brain: BrainSource | None = None, calibration: CalibrationFlow | None = None):
+                 brain: BrainSource | None = None, calibration: CalibrationFlow | None = None,
+                 cue: Callable[[str], None] | None = None):
         self.game = game
         self.input = CombinedInput(KeyboardCommands(), brain or KeyboardBrain(), force or KeyboardForce())
         self.calibration = calibration if calibration is not None and calibration.available else None
+        self._cue = cue or (lambda _: None)        # plays a calibration sound cue
         self.running = True
         self.help_open = False
         self.pause_reason = ""
@@ -70,6 +72,8 @@ class GameApp:
             elif action is Action.SKIP:
                 self.calibration.skip(now)
         self.calibration.update(now)
+        for cue in self.calibration.pop_cues():
+            self._cue(cue)
         return ()
 
     def _send_sample(self, timestamp: float):
@@ -211,7 +215,8 @@ def _bend_sounds() -> dict[EventKind, pygame.mixer.Sound]:
 
 
 def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool,
-        force: ForceSource | None = None, brain: BrainSource | None = None) -> int:
+        force: ForceSource | None = None, brain: BrainSource | None = None, key_hints: bool = False) -> int:
+    from .sound import Chimes
     from .view import GameView, WINDOW_SIZE
 
     app = None
@@ -229,8 +234,9 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
         game = GameSimulation(seed=seed)
         bands = tuple(level.min_strength for level in game.config.weapon.levels)
         calibration = CalibrationFlow.from_sources(force, brain, bands=bands)
-        app = GameApp(game, force=force, brain=brain, calibration=calibration)
-        view = GameView(screen, app.game.track, seed=seed)
+        chimes = Chimes(enabled=not headless and calibration.available)
+        app = GameApp(game, force=force, brain=brain, calibration=calibration, cue=chimes.play)
+        view = GameView(screen, app.game.track, seed=seed, key_hints=key_hints)
         sounds = {} if headless else _bend_sounds()
         rendered = 0
         while app.running and (frames is None or rendered < frames):
@@ -276,6 +282,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eeg", default="keyboard", metavar="SOURCE",
                         help="brain state source: keyboard (default), or udp / udp:PORT to receive "
                              "realtime_focus.py --udp 127.0.0.1:PORT (default port 9000)")
+    parser.add_argument("--keyboard-assist", action="store_true",
+                        help="show the gameplay key hints (F / J / 1-3 / Q-E / U-O) on screen; by default only "
+                             "the setting keys are shown, though the gameplay keys still work")
     args = parser.parse_args(argv)
     if args.frames is not None and args.frames < 1:
         parser.error("--frames must be positive")
@@ -294,7 +303,8 @@ def main(argv: list[str] | None = None) -> int:
             brain.close()
         parser.error(str(exc))
     rendered = run(seed=args.seed, headless=args.headless, frames=args.frames,
-                   screenshot=args.screenshot, demo=args.demo, force=force, brain=brain)
+                   screenshot=args.screenshot, demo=args.demo, force=force, brain=brain,
+                   key_hints=args.keyboard_assist)
     if args.frames is not None:
         print(f"Rendered {rendered} frames.")
     return 0

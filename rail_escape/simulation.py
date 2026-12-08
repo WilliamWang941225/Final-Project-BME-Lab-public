@@ -229,6 +229,8 @@ class GameSimulation:
             last_possession_s=self._last_possession_s,
             bend_decoy=self._visible_decoy(),
             chaser_staggered=self._elapsed < self._chaser_stagger_until,
+            shield_reach=self.config.cart_radius + self._shield_radius if self._elapsed < self._shield_until else 0.0,
+            boost_strength=self._boost_speed if self._elapsed < self._boost_until else 0.0,
         )
 
     def step(self, dt: float) -> tuple[GameEvent, ...]:
@@ -453,8 +455,10 @@ class GameSimulation:
             duration = definition.max_duration * charge
             if kind is UtilityWeapon.BOOST:
                 self._boost_speed, self._boost_until, self._boost_total = strength, self._elapsed + duration, duration
+                events.append(GameEvent(EventKind.BOOST, pos=origin))
             else:
                 self._shield_radius, self._shield_until, self._shield_total = strength, self._elapsed + duration, duration
+                events.append(GameEvent(EventKind.SHIELD, pos=origin))
 
     def _aim_attack(self, origin: Position, tangent: Position, stage: AttackStage,
                     mean: float) -> tuple[AttackArea, Ghost | None]:

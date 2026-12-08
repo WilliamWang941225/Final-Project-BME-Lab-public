@@ -10,7 +10,8 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 
 輸出
   p_focus : 0~1 的連續值 (可直接當遊戲 / 裝置的控制量)
-  state   : "Focus" / "Relax"，有遲滯 (>=hi 才轉 Focus，<=lo 才轉 Relax)，避免閃爍
+  state   : "Focus" / "Relax"，看 P(Focus) 的走向：下降且 <=hi 轉 Relax，上升且 >=lo 轉 Focus
+            (高於 hi 一定是 Focus、低於 lo 一定是 Relax；見 next_state)
 
 資料來源 (--source)
   replay    : 把一個 txt (單欄 EEG，512 Hz) 當成即時串流播放，用來測試
@@ -19,14 +20,14 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 
 個人校正 (選用，--calibrate 秒數)：先錄 Relax、再錄 Focus 各 N 秒 (建議 40 秒)，
 程式會訓練一個個人模型，與群體模型各占 50% 混合 (評估結果見 results_focus_relax.txt)。
-搭配遊戲時改用 --game-calibrate 秒數 (需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮，
-遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
+搭配遊戲時改用 --game-calibrate (預設每段 20 秒，需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮
+(放鬆閉眼、專注注視亮點)，遊戲每次開啟都從放鬆開始，遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
 
 範例 (在 repo 根目錄；--model 只寫檔名時，會到這個資料夾找)
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --speed 0
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
-  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --game-calibrate 40 --udp 127.0.0.1:9000
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --game-calibrate --udp 127.0.0.1:9000
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
 """
 import argparse
@@ -129,14 +130,28 @@ class FocusEngine:
         if self.personal is not None:
             w = float(self.bundle["blend_pop_weight"])
             p = w * p + (1 - w) * float(self.personal.predict_proba(feat)[0, 1])
-        self.p_smooth = p if self.p_smooth is None else self.ema * p + (1 - self.ema) * self.p_smooth
-        if self.state is None:
-            self.state = "Focus" if self.p_smooth >= 0.5 else "Relax"
-        elif self.p_smooth >= self.hi:
-            self.state = "Focus"
-        elif self.p_smooth <= self.lo:
-            self.state = "Relax"
+        previous = self.p_smooth
+        self.p_smooth = p if previous is None else self.ema * p + (1 - self.ema) * previous
+        self.state = next_state(self.state, previous, self.p_smooth, self.hi, self.lo)
         return dict(t=t, valid=True, p_raw=p, p_focus=self.p_smooth, state=self.state)
+
+
+def next_state(state, previous, p, hi, lo):
+    """依 P(Focus) 的走向判斷狀態（不會在 lo~hi 之間每筆來回跳）。
+
+    * 第一筆 (state 為 None)：p >= hi 為 Focus，否則 Relax。
+    * P(Focus) 下降且 <= hi：Relax。
+    * P(Focus) 上升且 >= lo：Focus。
+    * 其他情況（持平、在門檻外往反方向動）維持原狀態。
+    結果：高於 hi 一定是 Focus、低於 lo 一定是 Relax，lo~hi 之間跟著走向。
+    """
+    if state is None or previous is None:
+        return "Focus" if p >= hi else "Relax"
+    if p < previous and p <= hi:
+        return "Relax"
+    if p > previous and p >= lo:
+        return "Focus"
+    return state
 
 
 # ====================================================================== sources
@@ -318,21 +333,24 @@ def main():
     ap.add_argument("--port", help="brainlink 序列埠，例如 COM5 或 /dev/rfcomm0")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--calibrate", type=float, default=0.0, help="即時個人校正：每個狀態錄幾秒 (建議 40；0=不校正)")
-    ap.add_argument("--game-calibrate", type=float, default=0.0, metavar="SECONDS",
-                    help="由遊戲視窗指揮的個人校正：每個狀態錄幾秒 (建議 40；需要 --udp)")
+    ap.add_argument("--game-calibrate", type=float, nargs="?", default=0.0, const=game_calib.DEFAULT_SECONDS,
+                    metavar="SECONDS",
+                    help=f"由遊戲視窗指揮的個人校正：每個狀態錄幾秒 (只寫 --game-calibrate = "
+                         f"{game_calib.DEFAULT_SECONDS:g} 秒；需要 --udp)")
     ap.add_argument("--calib-relax", help="replay 模式的 Relax 校正檔")
     ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
     ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")
     ap.add_argument("--ema", type=float, default=0.5, help="P(Focus) 的指數平滑係數 (1=不平滑)")
-    ap.add_argument("--hi", type=float, default=0.6)
-    ap.add_argument("--lo", type=float, default=0.4)
+    ap.add_argument("--hi", type=float, default=0.8,
+                    help="P(Focus) 下降且 <= hi 時轉 Relax；第一筆 >= hi 才算 Focus")
+    ap.add_argument("--lo", type=float, default=0.65, help="P(Focus) 上升且 >= lo 時轉 Focus")
     ap.add_argument("--fast", action="store_true",
-                    help="低延遲模式：每 0.5 秒輸出、不平滑、無遲滯 (等同 --hop 0.5 --ema 1 --hi 0.5 --lo 0.5)；"
+                    help="低延遲模式：每 0.5 秒輸出、不平滑 (等同 --hop 0.5 --ema 1 --hi 0.85 --lo 0.65)；"
                          "狀態可能較容易閃爍")
     ap.add_argument("--udp", help="把每筆結果以 JSON 送到 host:port，例如 127.0.0.1:9000")
     args = ap.parse_args()
     if args.fast:
-        args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.5, 0.5
+        args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.85, 0.65
     if args.game_calibrate > 0 and not args.udp:
         ap.error("--game-calibrate 需要 --udp (遊戲透過同一個 UDP 通道指揮校正)")
     if args.game_calibrate > 0 and (args.calibrate > 0 or args.calib_relax or args.calib_focus):

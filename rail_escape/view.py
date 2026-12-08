@@ -14,6 +14,8 @@ from .model import (
     DEMO_FOURTH_SECTION_S, DEMO_STATION_S, DEMO_THIRD_SECTION_ENTRY, DEMO_TRACK,
     AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, UtilityWeapon,
     WeaponPhase, WeaponSnapshot,
+    UTILITY_WEAPONS, AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot,
+    UtilityWeapon, WeaponPhase, WeaponSnapshot,
 )
 
 
@@ -77,8 +79,27 @@ STAGE_COLORS = {AttackStage.CHARGING: (168, 186, 180), AttackStage.CONE: AMBER, 
 SHAPE_COLORS = {AttackShape.CONE: AMBER, AttackShape.CIRCLE: TEAL}
 # Strength level bands run from cool to hot; more levels interpolate along these stops.
 LEVEL_RAMP = ((96, 168, 196), (116, 218, 174), (236, 214, 110), (255, 140, 96))
-STROOP_WORDS = (("紅", "RED", (238, 86, 86)), ("綠", "GREEN", (92, 206, 116)),
-                ("藍", "BLUE", (96, 150, 255)), ("黃", "YELLOW", (246, 214, 72)))
+DOT_LIGHT = (255, 250, 232)   # the focus calibration dot at full brightness
+
+# ---- left-hand ability effects --------------------------------------------------
+# Shield (Relax): a calm blue bubble of hex cells that breathes, warns by flickering and shatters.
+# Boost (Focus / Stroop): a hot amber burst forward, wind streaks, afterimages and embers behind the cart.
+SHIELD_GLOW = (196, 240, 255)
+BOOST_HOT = (255, 236, 170)
+EFFECT_LIFE = {
+    EventKind.ATTACK: 0.66, EventKind.BANISH: 0.66, EventKind.POSSESSION: 0.66,
+    EventKind.SHIELD: 0.55, EventKind.BOOST: 0.5,
+}
+SHIELD_CELLS = 12
+SHIELD_WARN = 0.6          # seconds before the shield ends that it starts to flicker
+SHIELD_PRESS_GAP = 1.05    # chase gap at which the chaser is pressing on the shield
+SHATTER_LIFE = 0.45
+FIZZLE_LIFE = 0.35
+BOOST_FADE = 0.3
+BOOST_MAX = UTILITY_WEAPONS[UtilityWeapon.BOOST].max_strength
+STREAK_LANES = (-1.25, -0.85, -0.45, 0.5, 0.9, 1.3, -1.05, 1.1)
+# The cart's outline relative to its ground anchor (see GameView._cart), for afterimages.
+CART_SILHOUETTE = ((-43, -24), (16, -44), (48, -30), (37, -8), (-13, 12), (-35, 1))
 
 
 def mix(a, b, t: float):
@@ -92,13 +113,6 @@ def level_color(index: int, count: int):
     position = index / (count - 1) * (len(LEVEL_RAMP) - 1)
     low = min(int(position), len(LEVEL_RAMP) - 2)
     return mix(LEVEL_RAMP[low], LEVEL_RAMP[low + 1], position - low)
-
-
-def stroop_stimulus(index: int) -> tuple[int, int]:
-    """(word, ink) indices into ``STROOP_WORDS``; the ink never matches the word."""
-    word = (index * 7 + 3) % len(STROOP_WORDS)
-    ink = (word + 1 + (index // len(STROOP_WORDS)) % (len(STROOP_WORDS) - 1)) % len(STROOP_WORDS)
-    return word, ink
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,10 +129,17 @@ class Effect:
 
 
 class GameView:
-    def __init__(self, screen: pygame.Surface, track: Track, seed: int):
+    """``key_hints`` (keyboard-assist mode) shows the gameplay keys F / J / 1-3 / Q-E / U-O.
+
+    Without it (the default) only the setting keys Space / R / C / H / Esc and the
+    calibration keys appear on screen; the gameplay keys still work.
+    """
+
+    def __init__(self, screen: pygame.Surface, track: Track, seed: int, *, key_hints: bool = False):
         self.screen = screen
         self.track = track
         self.seed = seed
+        self.key_hints = key_hints
         self.camera = (0.0, 0.0)
         self.pixels_per_unit = PIXELS_PER_UNIT
         self._soft_layer = pygame.Surface(WORLD.size, pygame.SRCALPHA)
@@ -126,6 +147,9 @@ class GameView:
         self._font_file = self._chinese_font or pygame.font.match_font("segoeui,dejavusans,arial")
         self._fonts = {}
         self._effects: list[Effect] = []
+        self._endings: list[tuple[str, float, float]] = []   # ("shatter" / "fizzle", start, shield reach)
+        self._shield_before = (0.0, 0.0)                     # (remaining, reach) at the previous draw
+        self._boost_before = 0.0
         self._last_elapsed = 0.0
         self._forest = self._plant_forest(Random(seed))
         self._forest_cells: dict[tuple[int, int], list[int]] = {}
@@ -664,9 +688,11 @@ class GameView:
             points = self._attack_outline(preview)
             pygame.draw.polygon(self._soft_layer, (*accent, 26), points)
             pygame.draw.lines(self._soft_layer, (*accent, 120), True, points, 2)
+        self._shield_ground(snapshot, self._soft_layer)
+        self._boost_ground(snapshot, self._soft_layer)
         for effect in self._effects:
             event = effect.event
-            life = max(0.0, 1.0 - (snapshot.elapsed - effect.start) / 0.66)
+            life = max(0.0, 1.0 - (snapshot.elapsed - effect.start) / EFFECT_LIFE[event.kind])
             if event.kind is EventKind.ATTACK:
                 accent = SHAPE_COLORS[event.area.shape]
                 points = self._attack_outline(event.area)
@@ -678,6 +704,214 @@ class GameView:
                 pygame.draw.ellipse(self._soft_layer, (*PURPLE, round(235 * life)),
                                     (x - width, y - width / 2, 2 * width, width), 4)
         self.screen.blit(self._soft_layer, (0, 0))
+
+    # ---- left-hand ability effects ---------------------------------------------------
+    def _ring(self, center: Position, radius: float, *, start=0.0, sweep=tau, count=40, z=0):
+        return [self._project((center[0] + radius * cos(a), center[1] + radius * sin(a)), z)
+                for a in (start + sweep * i / count for i in range(count + 1))]
+
+    @staticmethod
+    def _hexagon(layer: pygame.Surface, center, size: float, color, width=0):
+        x, y = center
+        points = [(x + size * cos(a), y + size * 0.8 * sin(a)) for a in (pi / 6 + i * pi / 3 for i in range(6))]
+        pygame.draw.polygon(layer, color, points, width)
+
+    def _bubble(self, snapshot: GameSnapshot, reach: float) -> tuple[pygame.Rect, float, float]:
+        """Screen rect of the shield bubble around the cart, and its horizontal / vertical radii."""
+        sx, sy = self._project(snapshot.cart_pos)
+        rx = reach * self.pixels_per_unit
+        rz = rx * 0.78
+        cy = sy - 30 * self._actor_zoom()
+        return pygame.Rect(round(sx - rx), round(cy - rz), round(2 * rx), round(2 * rz)), rx, rz
+
+    @staticmethod
+    def _shield_alpha(snapshot: GameSnapshot) -> float:
+        breathing = 0.78 + 0.22 * sin(snapshot.elapsed * 2.2)
+        if snapshot.shield_remaining < SHIELD_WARN and int(snapshot.elapsed * 14) % 2:
+            breathing *= 0.3                                    # about to end: flicker
+        return breathing
+
+    def _boost_intensity(self, snapshot: GameSnapshot) -> float:
+        if snapshot.boost_remaining <= 0 or snapshot.boost_strength <= 0:
+            return 0.0
+        return min(1.0, 0.35 + 0.65 * snapshot.boost_strength / BOOST_MAX) * min(1.0, snapshot.boost_remaining / BOOST_FADE)
+
+    def _shield_ground(self, snapshot: GameSnapshot, layer: pygame.Surface):
+        """The protected ground: a breathing disc whose rim is a ring of slowly turning hex cells."""
+        reach = snapshot.shield_reach
+        if reach <= 0:
+            return
+        alpha = self._shield_alpha(snapshot)
+        ring = self._ring(snapshot.cart_pos, reach)
+        pygame.draw.polygon(layer, (*BLUE, round(48 * alpha)), ring)
+        pygame.draw.lines(layer, (*SHIELD_GLOW, round(170 * alpha)), True, ring, 2)
+        cx, cy = snapshot.cart_pos
+        for i in range(SHIELD_CELLS):
+            a = snapshot.elapsed * 0.5 + i * tau / SHIELD_CELLS
+            cell = self._project((cx + reach * cos(a), cy + reach * sin(a)))
+            self._hexagon(layer, cell, 6, (*BLUE, round(120 * alpha)))
+            self._hexagon(layer, cell, 6, (*SHIELD_GLOW, round(220 * alpha)), 2)
+
+    def _boost_ground(self, snapshot: GameSnapshot, layer: pygame.Surface):
+        """Two fading afterimages of the cart along the track behind it."""
+        k = self._boost_intensity(snapshot)
+        if k <= 0:
+            return
+        zoom = self._actor_zoom()
+        for back, alpha in ((0.65, 115), (1.3, 65)):
+            x, y = self._project(self.track.position_at(max(0.0, snapshot.cart_s - back)))
+            outline = [(x + dx * zoom, y + dy * zoom) for dx, dy in CART_SILHOUETTE]
+            pygame.draw.polygon(layer, (*AMBER, round(alpha * k)), outline)
+            pygame.draw.circle(layer, (*AMBER, round(alpha * k)), (x + 2 * zoom, y - 54 * zoom), 11 * zoom)
+
+    def _ability_air(self, snapshot: GameSnapshot):
+        """Shield bubble, boost streaks / embers, release bursts and endings, drawn above the actors and fog."""
+        busy = snapshot.shield_reach > 0 or snapshot.boost_remaining > 0 or self._endings or any(
+            effect.event.kind in (EventKind.SHIELD, EventKind.BOOST) for effect in self._effects)
+        if not busy:
+            return
+        layer = self._soft_layer
+        layer.fill((0, 0, 0, 0))
+        self._shield_air(snapshot, layer)
+        self._boost_air(snapshot, layer)
+        for effect in self._effects:
+            age = snapshot.elapsed - effect.start
+            u = min(1.0, age / EFFECT_LIFE[effect.event.kind])
+            if effect.event.kind is EventKind.SHIELD:
+                self._shield_burst(snapshot, layer, u)
+            elif effect.event.kind is EventKind.BOOST:
+                self._boost_burst(snapshot, layer, u, age)
+        for kind, start, reach in self._endings:
+            age = snapshot.elapsed - start
+            if kind == "shatter":
+                self._shield_shatter(snapshot, layer, age / SHATTER_LIFE, reach)
+            else:
+                self._boost_fizzle(snapshot, layer, age / FIZZLE_LIFE)
+        self.screen.blit(layer, (0, 0))
+
+    def _shield_air(self, snapshot: GameSnapshot, layer: pygame.Surface):
+        reach = snapshot.shield_reach
+        if reach <= 0:
+            return
+        alpha = self._shield_alpha(snapshot)
+        bubble, rx, rz = self._bubble(snapshot, reach)
+        pygame.draw.ellipse(layer, (*BLUE, round(30 * alpha)), bubble)
+        pygame.draw.ellipse(layer, (*SHIELD_GLOW, round(130 * alpha)), bubble, 2)
+        shine = bubble.inflate(-rx * 0.45, -rz * 0.45)
+        pygame.draw.arc(layer, (*SHIELD_GLOW, round(170 * alpha)), shine, radians(105), radians(160), 3)
+        if snapshot.chase_gap <= SHIELD_PRESS_GAP:
+            # The chaser is held off: ripples where it presses on the bubble.
+            dx = snapshot.monster_pos[0] - snapshot.cart_pos[0]
+            dy = snapshot.monster_pos[1] - snapshot.cart_pos[1]
+            distance = hypot(dx, dy) or 1.0
+            x, y = self._project((snapshot.cart_pos[0] + dx / distance * reach, snapshot.cart_pos[1] + dy / distance * reach))
+            y -= round(30 * self._actor_zoom())
+            for k in range(3):
+                phase = (snapshot.elapsed * 2.5 + k / 3) % 1.0
+                r = 6 + 22 * phase
+                pygame.draw.ellipse(layer, (*SHIELD_GLOW, round(210 * (1 - phase))),
+                                    (x - r, y - r * 1.3, 2 * r, 2.6 * r), 2)
+
+    def _shield_burst(self, snapshot: GameSnapshot, layer: pygame.Surface, u: float):
+        """Release: a ring sweeps out to the shield's edge and six hex plates fly out to lock into the rim."""
+        reach = snapshot.shield_reach
+        if reach <= 0:
+            return
+        ease = 1 - (1 - u) ** 3
+        ring = self._ring(snapshot.cart_pos, reach * (0.3 + 0.7 * ease))
+        pygame.draw.lines(layer, (*SHIELD_GLOW, round(255 * (1 - u))), True, ring, 4)
+        bubble, rx, rz = self._bubble(snapshot, reach)
+        pygame.draw.ellipse(layer, (*SHIELD_GLOW, round(80 * (1 - u))), bubble)
+        cx, cy = bubble.center
+        for i in range(6):
+            a = snapshot.elapsed * 0.5 + i * tau / 6
+            x, y = cx + cos(a) * rx * ease, cy + sin(a) * rz * ease
+            self._hexagon(layer, (x, y), 10 - 4 * ease, (*SHIELD_GLOW, round(235 * (1 - 0.6 * u))))
+
+    def _shield_shatter(self, snapshot: GameSnapshot, layer: pygame.Surface, u: float, reach: float):
+        """End: the bubble breaks into shards that fly out, fall and fade."""
+        if u >= 1:
+            return
+        bubble, rx, rz = self._bubble(snapshot, reach)
+        cx, cy = bubble.center
+        for i in range(12):
+            a = i * tau / 12 + 0.3
+            spread = 1 + 0.55 * u
+            x = cx + cos(a) * rx * spread
+            y = cy + sin(a) * rz * spread + 46 * u * u
+            size = 8 * (1 - u) + 2
+            spin = a + u * 5
+            shard = [(x + size * cos(spin + b), y + size * 0.7 * sin(spin + b)) for b in (0, 2.3, 4.0)]
+            pygame.draw.polygon(layer, (*SHIELD_GLOW, round(230 * (1 - u))), shard)
+
+    def _boost_air(self, snapshot: GameSnapshot, layer: pygame.Surface):
+        """While boosting: wind streaks rush backwards past the cart and embers trail from its rear."""
+        k = self._boost_intensity(snapshot)
+        if k <= 0:
+            return
+        tx, ty = self.track.tangent_at(snapshot.cart_s)
+        nx, ny = -ty, tx
+        cx, cy = snapshot.cart_pos
+        for i, lane in enumerate(STREAK_LANES):
+            phase = (snapshot.elapsed * 2.2 + i * 0.37) % 1.0
+            along = 1.0 - phase * 3.6
+            z = 12 + 13 * (i % 3)
+            start = (cx + tx * along + nx * lane, cy + ty * along + ny * lane)
+            end = (start[0] - tx * 1.4, start[1] - ty * 1.4)
+            pygame.draw.line(layer, (*BOOST_HOT, round(225 * k * (1 - phase))),
+                             self._project(start, z), self._project(end, z), 3 if i % 2 else 2)
+        rear = (cx - tx * 0.55, cy - ty * 0.55)
+        for j in range(9):
+            a = (snapshot.elapsed * 2.2 + j / 9) % 1.0
+            side = sin(j * 2.3) * 0.4 * a
+            ember = (rear[0] - tx * a * 1.3 + nx * side, rear[1] - ty * a * 1.3 + ny * side)
+            radius = max(1, round(5 * (1 - a)))
+            pygame.draw.circle(layer, (*mix(BOOST_HOT, AMBER, a), round(230 * (1 - a) * k)),
+                               self._project(ember, 12 + a * 22), radius)
+
+    def _boost_burst(self, snapshot: GameSnapshot, layer: pygame.Surface, u: float, age: float):
+        """Release: three chevrons shoot ahead, a shock wave opens behind and the cart flashes."""
+        tx, ty = self.track.tangent_at(snapshot.cart_s)
+        nx, ny = -ty, tx
+        cx, cy = snapshot.cart_pos
+        for i in range(3):
+            d = 0.5 + i * 0.45 + u * 2.6
+            alpha = round(255 * (1 - u) * (1 - 0.22 * i))
+            tip = self._project((cx + tx * (d + 0.32), cy + ty * (d + 0.32)), 22)
+            for side in (-1, 1):
+                wing = self._project((cx + tx * d + nx * 0.42 * side, cy + ty * d + ny * 0.42 * side), 22)
+                pygame.draw.line(layer, (*BOOST_HOT, alpha), wing, tip, 4)
+        back = atan2(-ty, -tx)
+        shock = self._ring(snapshot.cart_pos, 0.5 + u * 1.8, start=back - pi / 2, sweep=pi, count=20)
+        pygame.draw.lines(layer, (*AMBER, round(210 * (1 - u))), False, shock, 3)
+        if age < 0.15:
+            x, y = self._project(snapshot.cart_pos)
+            zoom = self._actor_zoom()
+            pygame.draw.circle(layer, (*BOOST_HOT, round(170 * (1 - age / 0.15))), (x, y - 30 * zoom), 36 * zoom)
+
+    def _boost_fizzle(self, snapshot: GameSnapshot, layer: pygame.Surface, u: float):
+        """A boost cut short (possession): sparks sputter out of the cart and drop."""
+        if u >= 1:
+            return
+        x, y = self._project(snapshot.cart_pos)
+        y -= 20 * self._actor_zoom()
+        for j in range(8):
+            a = j * tau / 8 + 0.4
+            px = x + cos(a) * (10 + 26 * u)
+            py = y + sin(a) * (6 + 12 * u) + 38 * u * u
+            pygame.draw.circle(layer, (*mix(AMBER, PURPLE, u), round(220 * (1 - u))), (px, py), max(1, round(3 * (1 - u))))
+
+    def _track_ability_endings(self, snapshot: GameSnapshot, reset: bool):
+        """Start a shatter when the shield ends and a fizzle when a boost is cut short."""
+        shield_left, reach = self._shield_before
+        if not reset and shield_left > 0 and snapshot.shield_remaining == 0 and reach > 0:
+            self._endings.append(("shatter", snapshot.elapsed, reach))
+        if not reset and self._boost_before > 0.1 and snapshot.boost_remaining == 0:
+            self._endings.append(("fizzle", snapshot.elapsed, 0.0))
+        self._shield_before = (snapshot.shield_remaining, snapshot.shield_reach)
+        self._boost_before = snapshot.boost_remaining
+        life = {"shatter": SHATTER_LIFE, "fizzle": FIZZLE_LIFE}
+        self._endings = [ending for ending in self._endings if 0.0 <= snapshot.elapsed - ending[1] < life[ending[0]]]
 
     def _world_callouts(self, snapshot: GameSnapshot):
         for effect in self._effects:
@@ -727,7 +961,8 @@ class GameView:
             # Long source names (ports, EEG mode hints) must not run into the progress bar;
             # shorten the names, never the connection state.
             room = HEADER_MODE_WIDTH - self._font(14).size(state)[0]
-            mode = self._fit(f"{inputs.force.source.name} · {inputs.brain.name}", 14, room) + state
+            names = f"{inputs.force.source.label(self.key_hints)} · {inputs.brain.label(self.key_hints)}"
+            mode = self._fit(names, 14, room) + state
         self._text(mode, 41, 55, 14, mode_color)
         self._text(self.label("沿軌道前往出口", "ROUTE TO EXIT"), 333, 31, 15, MUTED)
         self._text(f"{snapshot.progress:.0%}", 700, 26, 21, TEAL, bold=True)
@@ -751,9 +986,20 @@ class GameView:
         self._text(self.label(*phases[snapshot.phase]), 1169, 40, 16, TEAL, bold=True, center=True)
 
     # ---- HUD: graphical hand cards ------------------------------------------------
-    def _key_badge(self, x: int, y: int, key: str, accent):
+    def _hand_badge(self, x: int, y: int, key: str, accent, *, left: bool):
+        """The hand's key letter in keyboard-assist mode, otherwise a fist glyph."""
         pygame.draw.rect(self.screen, accent, (x, y, 37, 32), border_radius=7)
-        self._text(key, x + 18, y + 3, 21, INK, bold=True, center=True)
+        if self.key_hints:
+            self._text(key, x + 18, y + 3, 21, INK, bold=True, center=True)
+            return
+        fist = pygame.Rect(x + 10, y + 7, 17, 15)
+        pygame.draw.rect(self.screen, INK, (x + 14, fist.bottom - 2, 9, 7))          # wrist
+        pygame.draw.rect(self.screen, INK, fist, border_radius=5)
+        for i in (1, 2, 3):                                                            # finger gaps
+            gx = fist.x + round(i * fist.width / 4)
+            pygame.draw.line(self.screen, accent, (gx, fist.y + 1), (gx, fist.y + 6), 1)
+        thumb_x = fist.right - 1 if left else fist.x - 4                              # thumb toward the body
+        pygame.draw.rect(self.screen, INK, (thumb_x, fist.y + 7, 5, 8), border_radius=2)
 
     def _shield_icon(self, cx: int, cy: int, color):
         outline = [(cx - 11, cy - 12), (cx, cy - 15), (cx + 11, cy - 12), (cx + 10, cy + 2), (cx, cy + 14), (cx - 10, cy + 2)]
@@ -796,7 +1042,7 @@ class GameView:
         x = rect.x
         self._panel(rect)
         busy = ability.phase is WeaponPhase.COOLDOWN and not ability.active_remaining
-        self._key_badge(x + 15, rect.y + 14, "F", mix(accent, PANEL, 0.55) if busy else accent)
+        self._hand_badge(x + 15, rect.y + 14, "F", mix(accent, PANEL, 0.55) if busy else accent, left=True)
         icon = self._shield_icon if ability.kind is UtilityWeapon.SHIELD else self._boost_icon
         icon(x + 76, rect.y + 30, accent)
         name = self.label(*title)
@@ -908,8 +1154,9 @@ class GameView:
         x = rect.x
         self._panel(rect)
         cooling = weapon.phase is WeaponPhase.COOLDOWN
-        accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else AMBER
-        self._key_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent)
+        # Idle reads as the neutral "charging" grey; the badge takes a stage colour once that stage is reached.
+        accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else STAGE_COLORS[AttackStage.CHARGING]
+        self._hand_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent, left=False)
         self._text(self.label("武器", "Weapon"), x + 63, rect.y + 13, 26, bold=True)
         if not weapon.armed and weapon.phase is WeaponPhase.IDLE:
             text = self.label("放開以備妥", "Release to arm") if keyboard else self.label("放鬆以備妥", "Relax to arm")
@@ -934,13 +1181,13 @@ class GameView:
             active = brain is snapshot.brain
             pygame.draw.rect(self.screen, (38, 84, 68) if active else (23, 49, 48),
                              (x, 601, 126, 33), border_radius=8)
-            text = f"{key}  {label}" if inputs.brain.keyboard else label
+            text = f"{key}  {label}" if inputs.brain.keyboard and self.key_hints else label
             self._text(text, x + 63, 608, 16, TEAL if active else MUTED, bold=active, center=True)
         mode_guide = self.label("快／中／慢", "Fast / medium / slow")
         if not inputs.brain.keyboard:
             speeds = self.label("  ·  快／中／慢", "  ·  Fast / medium / slow")
             room = BRAIN_GUIDE_WIDTH - self._font(14).size(speeds)[0]
-            mode_guide = self._fit(inputs.brain.name, 14, room) + speeds
+            mode_guide = self._fit(inputs.brain.label(self.key_hints), 14, room) + speeds
         if snapshot.slow_remaining:
             mode_guide = self.label(f"附身減速剩餘 {snapshot.slow_remaining:.1f} 秒",
                                     f"Possessed for {snapshot.slow_remaining:.1f} s")
@@ -970,27 +1217,41 @@ class GameView:
         pygame.draw.rect(self.screen, TEAL, accent, border_radius=round(2 * scale))
 
         calibrate = self.label("   ·   C 重新校正", "   ·   C recalibrate") if can_calibrate else ""
+        keys = self.key_hints
         if help_open:
             title = self.label("操作說明", "Controls")
             lines = [
-                self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed."),
+                self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed.")
+                if keys else
+                self.label("腦波狀態 Relax／Focus／Stroop 控制礦車速度", "The brain state (Relax / Focus / Stroop) sets the cart speed."),
                 *self._force_help(inputs),
                 self.label("施放武器與被鬼附身都會暫時減速", "Casting and ghost contact temporarily slow the cart."),
             ]
             prompt = self.label("H  關閉說明", "H  Close help")
         elif phase is GamePhase.WAITING:
             title = self.label("森林礦車逃脫", "Forest Rail Escape")
-            lines = [
-                self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."),
-                self.label("右手 J：按越久，扇形 → 圓形；越用力，範圍越大。", "Right hand J: hold longer for cone → circle; push harder for more range."),
-                self.label("左手 F：高霧切護盾，低霧切加速。", "Left hand F: shield in high fog, boost in low fog."),
-                self.label(f"1 / 2 / 3 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 / 3 choose cart speed   ·   H opens help{calibrate}"),
-            ]
+            if keys:
+                lines = [
+                    self.label("右手 J：按越久，扇形 → 圓形；越用力，範圍越大。", "Right hand J: hold longer for cone → circle; push harder for more range."),
+                    self.label("左手 F：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand F: a shield in Relax, a boost in Focus / Stroop."),
+                    self.label(f"1 / 2 / 3 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 / 3 choose cart speed   ·   H opens help{calibrate}"),
+                ]
+            else:
+                lines = [
+                    self.label("右手：握越久，扇形 → 圓形；越用力，範圍越大。", "Right hand: hold longer for cone → circle; squeeze harder for more range."),
+                    self.label("左手：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand: a shield in Relax, a boost in Focus / Stroop."),
+                    self.label(f"腦波狀態決定車速   ·   H 查看說明{calibrate}", f"Your brain state sets the speed   ·   H opens help{calibrate}"),
+                ]
+            lines.insert(0, self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."))
             prompt = self.label("Space  開始", "Space  Start")
         elif phase is GamePhase.PAUSED:
             title = self.label("遊戲暫停", "Paused")
+            if inputs.force.source.keyboard and keys:
+                release = self.label("先放開 F 與 J，再按 Space 繼續。", "Release F and J, then press Space to resume.")
+            else:
+                release = self.label("先放鬆雙手，再按 Space 繼續。", "Relax both hands, then press Space to resume.")
             lines = [
-                self.label("先放開 F 與 J，再按 Space 繼續。", "Release F and J, then press Space to resume."),
+                release,
                 self.label(f"H 查看操作說明   ·   R 重新開始{calibrate}", f"H for controls   ·   R to restart{calibrate}"),
             ]
             if pause_reason == "focus":
@@ -999,8 +1260,6 @@ class GameView:
                 lines.insert(0, self.label("畫面更新中斷，遊戲已暫停。", "The game paused after a frame stall."))
             if pause_reason == "signal":
                 lines.insert(0, self.label("訊號中斷，遊戲已暫停。", "The game paused after the signal was lost."))
-            if not inputs.force.source.keyboard:
-                lines[-2] = self.label("先放鬆雙手，再按 Space 繼續。", "Relax both hands, then press Space to resume.")
             prompt = self.label("Space  繼續", "Space  Resume")
         else:
             title = self.label("逃出森林", "You escaped") if phase is GamePhase.WON else self.label("被追上了", "The chaser caught you")
@@ -1026,7 +1285,7 @@ class GameView:
                    INK if ready else TEXT, bold=True, center=True)
 
     def _force_help(self, inputs: InputStatus) -> list[str]:
-        if inputs.force.source.keyboard:
+        if inputs.force.source.keyboard and self.key_hints:
             return [
                 self.label("J   右手武器：按住越久，扇形 → 圓形；放開攻擊", "J   Right-hand weapon: hold for cone → circle, release to strike."),
                 self.label("F   左手：高霧切護盾，低霧切加速", "F   Left hand: shield in high fog, boost in low fog."),
@@ -1042,7 +1301,7 @@ class GameView:
         if not inputs.connected:
             return self.label("等待訊號恢復", "Waiting for signal")
         if inputs.release_required:
-            if inputs.force.source.keyboard:
+            if inputs.force.source.keyboard and self.key_hints:
                 return self.label("先放開 F 與 J", "Release F and J")
             return self.label("先放鬆雙手", "Relax both hands")
         return self.label("切回遊戲視窗", "Return to the game window")
@@ -1066,12 +1325,13 @@ class GameView:
                        center=True)
 
         middle = 330
-        if screen.visual == "fixation":
-            pygame.draw.circle(self.screen, TEXT, (640, middle - 20), 7)
-        elif screen.visual == "stroop":
-            word, ink = stroop_stimulus(screen.stimulus)
-            zh, en, _ = STROOP_WORDS[word]
-            self._text(self.label(zh, en), 640, middle - 62, 64, STROOP_WORDS[ink][2], bold=True, center=True)
+        if screen.visual == "eyes_closed":
+            self._closed_eye(640, middle - 30)
+        elif screen.visual == "dot":
+            # A still dot on a dark well; each dim is one fixed step darker and never recovers.
+            pygame.draw.circle(self.screen, (6, 16, 18), (640, middle - 20), 30)
+            level = max(0.0, min(1.0, screen.brightness))
+            pygame.draw.circle(self.screen, mix((6, 16, 18), DOT_LIGHT, level), (640, middle - 20), 11)
         elif screen.visual == "emg":
             for i, (name, level) in enumerate(screen.bars):
                 self._calibration_bar(pygame.Rect(400, middle - 52 + i * 40, 520, 18), self.label(*name), level, screen.bands)
@@ -1089,6 +1349,15 @@ class GameView:
             self._text(self.label(*screen.prompt), 640, 444, 19, INK, bold=True, center=True)
         hints = "    ·    ".join(self.label(*hint) for hint in (*screen.hints, ("Esc  離開", "Esc  Quit")))
         self._text(hints, 640, 488, 15, MUTED, center=True)
+
+    def _closed_eye(self, cx: int, cy: int):
+        """A closed eye: a downward lid curve with lashes (the relax step is recorded with eyes closed)."""
+        lid = pygame.Rect(cx - 44, cy - 26, 88, 44)
+        pygame.draw.arc(self.screen, TEXT, lid, pi + 0.25, 2 * pi - 0.25, 4)
+        for t in (-0.62, -0.31, 0.0, 0.31, 0.62):
+            a = 1.5 * pi + t                                  # points along the lower half of the lid
+            x, y = cx + 44 * cos(a), cy - 4 - 22 * sin(a)
+            pygame.draw.line(self.screen, TEXT, (x, y), (x + 9 * sin(t), y + 11), 3)
 
     def _calibration_bar(self, rect: pygame.Rect, name: str, level: float, bands: tuple[float, ...]):
         self._text(name, rect.x - 70, rect.y - 3, 18, TEXT, bold=True)
@@ -1113,12 +1382,15 @@ class GameView:
         self.camera = snapshot.cart_pos
         self.pixels_per_unit = PIXELS_PER_UNIT + (MAX_FOG_PIXELS_PER_UNIT - PIXELS_PER_UNIT) * snapshot.fog
         # Restart and start can both arrive before the next draw.
-        if snapshot.phase is GamePhase.WAITING or snapshot.elapsed < self._last_elapsed:
+        reset = snapshot.phase is GamePhase.WAITING or snapshot.elapsed < self._last_elapsed
+        if reset:
             self._effects.clear()
+            self._endings.clear()
+        self._track_ability_endings(snapshot, reset)
         self._last_elapsed = snapshot.elapsed
-        self._effects = [effect for effect in self._effects if 0.0 <= snapshot.elapsed - effect.start < 0.66]
-        self._effects.extend(Effect(event, snapshot.elapsed) for event in events
-                             if event.kind in (EventKind.ATTACK, EventKind.BANISH, EventKind.POSSESSION))
+        self._effects = [effect for effect in self._effects
+                         if 0.0 <= snapshot.elapsed - effect.start < EFFECT_LIFE[effect.event.kind]]
+        self._effects.extend(Effect(event, snapshot.elapsed) for event in events if event.kind in EFFECT_LIFE)
         self.screen.set_clip(WORLD)
         tiles = list(self._floor_tiles())
         forest = self._visible_forest(round(110 * self.pixels_per_unit / PIXELS_PER_UNIT))
@@ -1130,6 +1402,7 @@ class GameView:
         self._world_effects(snapshot)
         self._draw_actors(snapshot, forest)
         self._draw_fog(snapshot, tiles, fog_color)
+        self._ability_air(snapshot)
         self._world_callouts(snapshot)
         if calibration is None:
             self._overlay(snapshot, inputs, help_open, pause_reason, can_calibrate)

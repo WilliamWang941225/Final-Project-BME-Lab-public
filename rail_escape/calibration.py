@@ -3,20 +3,23 @@
 Sources that need calibration expose ``calibration_task(bands=...)``; keyboard
 sources do not, so keyboard play (and ``--demo``) skips this screen. The app
 drives the flow with its own clock and keys (Space confirm, R redo, S skip) and
-the view draws ``CalibrationScreen``. This module must not import pygame.
+the view draws ``CalibrationScreen``. Tasks may queue sound cues (``pop_cues``)
+that the app plays. This module must not import pygame.
 """
 
 from dataclasses import dataclass, replace
+from random import Random
 
+from .dot_task import PASS_RATE, DotResult, DotTask
 from .signal_input import eeg_game_calibration as eeg
 from .signal_input.emg_calibration import EMG_STEPS, step_value, weak_contrast
 
 Text = tuple[str, str]   # (zh, en)
 
 PREPARE_SECONDS = 2.0    # countdown between Space and an EMG recording
-STROOP_PERIOD = 1.5      # seconds per Stroop word during the EEG focus recording
 RESEND_AFTER = 1.0       # resend an unanswered EEG command after this many seconds
-LEGACY_PREDICTIONS = 3   # predictions without calibration packets: the EEG program calibrated elsewhere
+LEGACY_PREDICTIONS = 3   # predictions after our restart without any calibration packet: no --game-calibrate
+CUE_RELAX_END = "end"    # sound cue: the eyes-closed relax recording is over
 
 SPACE_START: Text = ("Space  開始", "Space  Start")
 SPACE_CONTINUE: Text = ("Space  繼續", "Space  Continue")
@@ -36,8 +39,8 @@ class CalibrationScreen:
     warning: bool = False
     progress: float | None = None          # recording progress 0-1
     countdown: float | None = None         # seconds until recording starts
-    visual: str = ""                       # "", "fixation", "stroop" or "emg"
-    stimulus: int = 0                      # Stroop word index
+    visual: str = ""                       # "", "eyes_closed", "dot" or "emg"
+    brightness: float = 1.0                # the focus dot's brightness 0-1
     bars: tuple[tuple[Text, float], ...] = ()
     bands: tuple[float, ...] = ()
     part: int = 1
@@ -160,87 +163,161 @@ def _answered(msg: dict, status: dict | None) -> bool:
     if status is None:
         return False
     state, step = status.get("status"), status.get("step")
-    if state not in (eeg.WAITING, eeg.FAILED):
-        return True                                  # recording, fitting or done: it moved on
-    if msg["cmd"] == eeg.CMD_RECORD:
-        return state != eeg.WAITING or step != msg.get("step")
-    if msg["cmd"] == eeg.CMD_RESTART:
+    cmd = msg["cmd"]
+    if cmd == eeg.CMD_RESTART:
         return state == eeg.WAITING and step == eeg.RELAX
-    return False                                     # skip: answered by "done"
+    if cmd == eeg.CMD_RECORD:                        # still waiting (or reviewing) at that step: not yet
+        return not (state in (eeg.WAITING, eeg.REVIEW) and step == msg.get("step"))
+    if cmd == eeg.CMD_FIT:
+        return state != eeg.REVIEW
+    return state not in (eeg.WAITING, eeg.REVIEW, eeg.FAILED)   # skip: answered by "done"
+
+
+def _percent(result: DotResult) -> Text:
+    rate = round(result.rate * 100)
+    return (f"命中率 {rate}%（{result.hits}/{result.dims}，誤按 {result.false_presses} 次）",
+            f"Hit rate {rate}% ({result.hits}/{result.dims}, {result.false_presses} extra presses)")
 
 
 class EEGCalibrationTask:
-    """Drives ``realtime_focus.py --game-calibrate`` over the brain source's UDP link."""
+    """Drives ``realtime_focus.py --game-calibrate`` over the brain source's UDP link.
+
+    * Sync: every session (and key C) first sends ``restart`` until the EEG program
+      reports relax/waiting, so a calibration left over from an earlier game
+      window never carries over. Statuses seen before that are ignored.
+    * Relax: eyes closed for the whole recording; a beep (cue) marks its end.
+    * Focus: a still dot dims now and then (``DotTask``); Space within 1 s of each
+      dim. At review the recording is fitted only with a hit rate >= 80%,
+      otherwise the focus step is recorded again. Stroop is not calibrated.
+    """
 
     title: Text = ("腦波校正", "EEG calibration")
 
-    def __init__(self, receiver, port: int):
+    def __init__(self, receiver, port: int, *, rng: Random | None = None):
         self.receiver = receiver
         self.port = port
+        self._rng = rng or Random()
+        self.cues: list[str] = []
         self._reset()
 
     def _reset(self):
         self.done = False
         self._legacy = False
-        self._sent: tuple[dict, float] | None = None
+        self._synced = False
+        self._sent: tuple[dict, float | None] | None = None
         self._prediction_floor = self.receiver.n_predictions
         self._done_floor: int | None = None
+        self._dot: DotTask | None = None
+        self._result: DotResult | None = None
+        self._seen: tuple[str, str] | None = None     # (step, status) at the previous update
 
     def restart(self):
-        """Recalibrate (key C): ask a running EEG program to start over."""
+        """Recalibrate (key C): ask the running EEG program to start over at Relax."""
         self.receiver.update()
         self.receiver.calibration = None
-        self.receiver.send(eeg.command(eeg.CMD_RESTART))
         self._reset()
+        self._request_sync()
+
+    def pop_cues(self) -> list[str]:
+        cues, self.cues = self.cues, []
+        return cues
 
     @property
     def _status(self) -> dict | None:
         return self.receiver.calibration
 
-    def _send(self, msg: dict, now: float):
+    def _send(self, msg: dict, now: float | None):
+        """Send now and resend every RESEND_AFTER s until answered (``now`` None: time it from the next update)."""
         self.receiver.send(msg)
         self._sent = (msg, now)
 
-    def confirm(self, now: float):
+    def _request_sync(self, now: float | None = None):
+        if self.receiver.peer is None:
+            return                                        # nothing heard yet: update() asks once it is
+        self._prediction_floor = self.receiver.n_predictions
+        self._send(eeg.command(eeg.CMD_RESTART), now)
+
+    def _state(self) -> tuple[str | None, str | None]:
         status = self._status
+        return (None, None) if status is None else (status.get("status"), status.get("step"))
+
+    def confirm(self, now: float):
         if self._legacy:
             self.done = True
-        elif status is None:
             return
-        elif status.get("status") == eeg.WAITING:
-            self._send(eeg.command(eeg.CMD_RECORD, status.get("step")), now)
-        elif status.get("status") == eeg.FAILED:
+        if not self._synced:
+            return
+        state, step = self._state()
+        if state == eeg.WAITING:
+            self._send(eeg.command(eeg.CMD_RECORD, step), now)
+        elif state == eeg.RECORDING and step == eeg.FOCUS and self._dot is not None:
+            self._dot.press(now)                          # Space is the response to a dim
+        elif state == eeg.REVIEW and self._result is not None and not self._result.passed:
+            self._dot, self._result = None, None
+            self._send(eeg.command(eeg.CMD_RECORD, eeg.FOCUS), now)
+        elif state == eeg.FAILED:
             self._send(eeg.command(eeg.CMD_RESTART), now)
 
     def redo(self, now: float):
-        status = self._status
-        if status is not None and status.get("status") in (eeg.WAITING, eeg.FAILED):
+        if self._synced and self._state()[0] in (eeg.WAITING, eeg.REVIEW, eeg.FAILED):
             self._send(eeg.command(eeg.CMD_RESTART), now)
 
     def skip(self, now: float):
-        status = self._status
-        if status is not None and status.get("status") in (eeg.WAITING, eeg.FAILED):
+        if self._synced and self._state()[0] in (eeg.WAITING, eeg.REVIEW, eeg.FAILED):
             self._send(eeg.command(eeg.CMD_SKIP), now)
 
     def update(self, now: float):
         receiver = self.receiver
         receiver.update()
         status = self._status
-        if status is not None and status.get("status") == eeg.DONE and self._done_floor is None:
-            self._done_floor = receiver.n_predictions
         if self._done_floor is not None:
             # Warm-up: wait for the first valid prediction from the new model.
             if receiver.n_predictions > self._done_floor and receiver.valid and receiver.connected:
                 self.done = True
             return
-        if status is None and receiver.n_predictions - self._prediction_floor >= LEGACY_PREDICTIONS:
-            self._legacy = True
+        if not self._synced and not self._legacy:
+            if self._sent is None:
+                self._request_sync(now)
+            elif status is None and receiver.n_predictions - self._prediction_floor >= LEGACY_PREDICTIONS:
+                self._legacy, self._sent = True, None     # predictions but no calibration packets
+        if self._legacy:
+            return
         if self._sent is not None:
             msg, sent_at = self._sent
             if _answered(msg, status):
                 self._sent = None
+                if msg["cmd"] == eeg.CMD_RESTART:
+                    self._synced = True
+            elif sent_at is None:
+                self._sent = (msg, now)
             elif now - sent_at >= RESEND_AFTER:
                 self._send(msg, now)
+        if self._synced:
+            self._follow(now)
+
+    def _follow(self, now: float):
+        """Track the EEG program's steps: the relax-end beep, the focus dot and the review."""
+        state, step = self._state()
+        status = self._status
+        if self._seen == (eeg.RELAX, eeg.RECORDING) and (step, state) != (eeg.RELAX, eeg.RECORDING) \
+                and step == eeg.FOCUS:
+            self.cues.append(CUE_RELAX_END)
+        self._seen = (step, state)
+        if state == eeg.DONE:                             # fitted, or skipped at either step
+            self._done_floor = self.receiver.n_predictions
+        elif step == eeg.RELAX:
+            self._dot, self._result = None, None
+        elif state == eeg.RECORDING and self._dot is None and self._result is None:
+            self._dot = DotTask(now, float(status.get("total") or eeg.DEFAULT_SECONDS), self._rng)
+        elif state == eeg.REVIEW and self._result is None and not self._awaiting(eeg.CMD_RECORD):
+            # (A retest was just requested: this REVIEW is the old one, not a new recording.)
+            self._result = self._dot.result(now) if self._dot is not None else DotResult(0, 0, 0, 0)
+            self._dot = None
+            if self._result.passed:
+                self._send(eeg.command(eeg.CMD_FIT), now)
+
+    def _awaiting(self, cmd: str) -> bool:
+        return self._sent is not None and self._sent[0]["cmd"] == cmd
 
     def screen(self, now: float) -> CalibrationScreen:
         status = self._status
@@ -251,40 +328,62 @@ class EEGCalibrationTask:
             return CalibrationScreen(
                 title, 1, 1,
                 (("腦波程式已在輸出判斷結果，沒有使用遊戲內校正。", "The EEG program is already sending readings without in-game calibration."),
-                 ("要在這裡校正，請用 --game-calibrate 40 重新啟動它。", "To calibrate here, restart it with --game-calibrate 40.")),
+                 ("要在這裡校正，請加 --game-calibrate 重新啟動它。", "To calibrate here, restart it with --game-calibrate.")),
                 SPACE_CONTINUE,
             )
-        if status is None or not self.receiver.connected:
-            command = f"realtime_focus.py … --game-calibrate 40 --udp 127.0.0.1:{self.port}"
+        if not self.receiver.connected or (status is None and self._sent is None):
+            command = f"realtime_focus.py … --game-calibrate --udp 127.0.0.1:{self.port}"
             return CalibrationScreen(
                 title, 1, 2,
                 (("等待腦波程式…請在另一個終端機執行：", "Waiting for the EEG program. Run this in another terminal:"),
                  (command, command)),
                 message=("尚未收到腦波資料", "No EEG data yet"), warning=True,
             )
-        state, step = status.get("status"), status.get("step")
+        if not self._synced:
+            return CalibrationScreen(title, 1, 2, (("與腦波程式同步中…", "Syncing with the EEG program…"),))
+        state, step = self._state()
         total = float(status.get("total") or 0.0)
         done = float(status.get("done") or 0.0)
-        number = 2 if step == eeg.FOCUS else 1
         focus = step == eeg.FOCUS
-        visual = "stroop" if focus else "fixation"
-        stimulus = int(now / STROOP_PERIOD)
-        instruction = (("專注：心中默念每個字的「顏色」，不是字本身。", "Focus: silently name each word's INK colour, not the word.")
-                       if focus else
-                       ("放鬆：看著中央的點，保持不動、不要說話。", "Relax: look at the dot; stay still and quiet."))
+        number = 2 if focus else 1
         skip = ("S  略過（使用群體模型）", "S  Skip (use the general model)")
+        redo = ("R  從放鬆重錄", "R  Redo from relax")
+        if focus:
+            visual = "dot"
+            instruction = ("專注：盯著亮點，它每暗一次，就在 1 秒內按 Space。", "Focus: watch the dot; each time it dims, press Space within 1 s.")
+        else:
+            visual = "eyes_closed"
+            instruction = ("放鬆：閉上眼睛、保持不動，聽到「嗶」一聲再睜開。", "Relax: close your eyes and stay still; open them at the beep.")
+        brightness = self._dot.brightness(now) if self._dot is not None else 1.0
         if state == eeg.WAITING:
             waiting = self._sent is not None
-            detail = (f"按 Space 開始錄 {total:g} 秒。", f"Press Space to record {total:g} s.")
-            hints = ((("R  從放鬆重錄", "R  Redo from relax"),) if focus else ()) + (skip,)
+            detail = ((f"按 Space 後閉上眼睛，錄 {total:g} 秒。", f"Press Space, then close your eyes for {total:g} s.")
+                      if not focus else
+                      (f"按 Space 開始錄 {total:g} 秒；亮點會暗好幾次，不會再變亮。",
+                       f"Press Space to record {total:g} s; the dot dims several times and never brightens."))
+            hints = ((redo,) if focus else ()) + (skip,)
             return CalibrationScreen(title, number, 2, (instruction, detail), None if waiting else SPACE_START, hints,
-                                     ("開始中…", "Starting…") if waiting else None, visual=visual, stimulus=stimulus)
+                                     ("開始中…", "Starting…") if waiting else None, visual=visual)
         if state == eeg.RECORDING:
             progress = done / total if total else 0.0
             return CalibrationScreen(title, number, 2, (instruction,), progress=min(1.0, progress),
-                                     visual=visual, stimulus=stimulus)
+                                     visual=visual, brightness=brightness)
+        if state == eeg.REVIEW:
+            result = self._result
+            if self._awaiting(eeg.CMD_RECORD):            # retest requested; the program has not started yet
+                return CalibrationScreen(title, 2, 2, (instruction,), message=("開始中…", "Starting…"), visual="dot")
+            if result is None or result.passed:
+                lines = ((_percent(result),) if result is not None else ()) + (("建立個人模型中…", "Building your personal model…"),)
+                return CalibrationScreen(title, 2, 2, lines)
+            target = round(PASS_RATE * 100)
+            return CalibrationScreen(
+                title, 2, 2, (_percent(result), (f"命中率需達 {target}%，請再測一次專注。", f"You need {target}%: record the focus step again.")),
+                ("Space  重測專注", "Space  Retest focus"), (redo, skip),
+                (f"命中率低於 {target}%", f"Hit rate below {target}%"), True, visual="dot",
+            )
         if state == eeg.FITTING:
-            return CalibrationScreen(title, 2, 2, (("建立個人模型中…", "Building your personal model…"),))
+            lines = ((_percent(self._result),) if self._result is not None else ()) + (("建立個人模型中…", "Building your personal model…"),)
+            return CalibrationScreen(title, 2, 2, lines)
         if state == eeg.FAILED:
             reason = status.get("message") or ""
             return CalibrationScreen(title, number, 2, (("校正失敗，請重新錄製。", "Calibration failed; please record again."),),
@@ -341,6 +440,15 @@ class CalibrationFlow:
         for task in self.tasks:
             task.restart()
         self.index = 0
+
+    def pop_cues(self) -> list[str]:
+        """Sound cues the tasks queued since the last call (e.g. the end of the eyes-closed relax)."""
+        cues = []
+        for task in self.tasks:
+            pop = getattr(task, "pop_cues", None)
+            if pop is not None:
+                cues.extend(pop())
+        return cues
 
     def screen(self, now: float) -> CalibrationScreen | None:
         if not self.active:

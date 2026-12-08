@@ -57,6 +57,8 @@ class EventKind(str, Enum):
     CHASER_HIT = "chaser_hit"
     POSSESSION = "possession"
     DESPAWN = "despawn"
+    SHIELD = "shield"       # the left hand released a shield (pos: the cart)
+    BOOST = "boost"         # the left hand released a boost (pos: the cart)
     WON = "won"
     LOST = "lost"
 
@@ -544,6 +546,8 @@ class GameSnapshot:
     bend_decoy: Position | None = None
     bend_stopped: bool = False
     chaser_staggered: bool = False
+    shield_reach: float = 0.0       # world radius around the cart centre that the active shield covers
+    boost_strength: float = 0.0     # extra speed (u/s) of the active boost
 
 
 @dataclass(frozen=True, slots=True)
