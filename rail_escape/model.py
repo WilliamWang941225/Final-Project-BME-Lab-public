@@ -52,6 +52,8 @@ class EventKind(str, Enum):
     SPAWN = "spawn"
     POSSESSION = "possession"
     DESPAWN = "despawn"
+    SHIELD = "shield"       # the left hand released a shield (pos: the cart)
+    BOOST = "boost"         # the left hand released a boost (pos: the cart)
     WON = "won"
     LOST = "lost"
 
@@ -344,6 +346,8 @@ class GameSnapshot:
     boost_remaining: float = 0.0
     shield_remaining: float = 0.0
     last_possession_s: float | None = None
+    shield_reach: float = 0.0       # world radius around the cart centre that the active shield covers
+    boost_strength: float = 0.0     # extra speed (u/s) of the active boost
 
 
 @dataclass(frozen=True, slots=True)

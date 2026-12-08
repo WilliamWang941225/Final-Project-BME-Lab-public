@@ -443,6 +443,39 @@ def test_view_draws_the_calibration_screen(calibrating):
         pygame.font.quit()
 
 
+def test_view_draws_shield_and_boost_effects_and_their_endings(app):
+    from dataclasses import replace
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7)
+        base = replace(app.game.snapshot(), phase=GamePhase.RUNNING, elapsed=1.0)
+        view.draw(base, app.input.status(), ())
+        plain = pygame.image.tobytes(screen, "RGB")
+        cart = base.cart_pos
+        frames = (
+            (replace(base, elapsed=1.1, shield_remaining=2.0, shield_reach=1.6), (GameEvent(EventKind.SHIELD, pos=cart),)),
+            (replace(base, elapsed=1.2, shield_remaining=1.9, shield_reach=1.6), ()),
+            (replace(base, elapsed=1.3, shield_remaining=0.3, shield_reach=1.6), ()),           # flickering
+            (replace(base, elapsed=1.4), ()),                                                       # shatter
+            (replace(base, elapsed=1.5, boost_remaining=1.0, boost_strength=2.2), (GameEvent(EventKind.BOOST, pos=cart),)),
+            (replace(base, elapsed=1.6, boost_remaining=0.9, boost_strength=2.2), ()),
+            (replace(base, elapsed=1.7), ()),                                                       # cut short: fizzle
+        )
+        endings = []
+        for snapshot, events in frames:
+            view.draw(snapshot, app.input.status(), events)
+            assert pygame.image.tobytes(screen, "RGB") != plain
+            endings.append([kind for kind, *_ in view._endings])
+        assert "shatter" in endings[3] and "fizzle" in endings[6]
+        view.draw(replace(base, elapsed=3.0), app.input.status(), ())                            # everything has faded
+        assert view._endings == [] and view._effects == []
+    finally:
+        pygame.font.quit()
+
+
 def test_clean_hud_is_the_default_and_keyboard_assist_adds_key_hints(app, monkeypatch):
     from rail_escape import view as view_module
     from rail_escape.view import GameView, WINDOW_SIZE
