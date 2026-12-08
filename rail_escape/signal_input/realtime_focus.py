@@ -10,7 +10,8 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 
 輸出
   p_focus : 0~1 的連續值 (可直接當遊戲 / 裝置的控制量)
-  state   : "Focus" / "Relax"，有遲滯 (>=hi 才轉 Focus，<=lo 才轉 Relax)，避免閃爍
+  state   : "Focus" / "Relax"，看 P(Focus) 的走向：下降且 <=hi 轉 Relax，上升且 >=lo 轉 Focus
+            (高於 hi 一定是 Focus、低於 lo 一定是 Relax；見 next_state)
 
 資料來源 (--source)
   replay    : 把一個 txt (單欄 EEG，512 Hz) 當成即時串流播放，用來測試
@@ -129,14 +130,28 @@ class FocusEngine:
         if self.personal is not None:
             w = float(self.bundle["blend_pop_weight"])
             p = w * p + (1 - w) * float(self.personal.predict_proba(feat)[0, 1])
-        self.p_smooth = p if self.p_smooth is None else self.ema * p + (1 - self.ema) * self.p_smooth
-        if self.state is None:
-            self.state = "Focus" if self.p_smooth >= 0.8 else "Relax"
-        if self.state == "Focus" and self.p_smooth <= self.hi:
-            self.state = "Relax"
-        elif self.state == "Relax" and self.p_smooth >= self.lo:
-            self.state = "Focus"
+        previous = self.p_smooth
+        self.p_smooth = p if previous is None else self.ema * p + (1 - self.ema) * previous
+        self.state = next_state(self.state, previous, self.p_smooth, self.hi, self.lo)
         return dict(t=t, valid=True, p_raw=p, p_focus=self.p_smooth, state=self.state)
+
+
+def next_state(state, previous, p, hi, lo):
+    """依 P(Focus) 的走向判斷狀態（不會在 lo~hi 之間每筆來回跳）。
+
+    * 第一筆 (state 為 None)：p >= hi 為 Focus，否則 Relax。
+    * P(Focus) 下降且 <= hi：Relax。
+    * P(Focus) 上升且 >= lo：Focus。
+    * 其他情況（持平、在門檻外往反方向動）維持原狀態。
+    結果：高於 hi 一定是 Focus、低於 lo 一定是 Relax，lo~hi 之間跟著走向。
+    """
+    if state is None or previous is None:
+        return "Focus" if p >= hi else "Relax"
+    if p < previous and p <= hi:
+        return "Relax"
+    if p > previous and p >= lo:
+        return "Focus"
+    return state
 
 
 # ====================================================================== sources
@@ -324,10 +339,11 @@ def main():
     ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
     ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")
     ap.add_argument("--ema", type=float, default=0.5, help="P(Focus) 的指數平滑係數 (1=不平滑)")
-    ap.add_argument("--hi", type=float, default=0.8)
-    ap.add_argument("--lo", type=float, default=0.65)
+    ap.add_argument("--hi", type=float, default=0.8,
+                    help="P(Focus) 下降且 <= hi 時轉 Relax；第一筆 >= hi 才算 Focus")
+    ap.add_argument("--lo", type=float, default=0.65, help="P(Focus) 上升且 >= lo 時轉 Focus")
     ap.add_argument("--fast", action="store_true",
-                    help="低延遲模式：每 0.5 秒輸出、不平滑、無遲滯 (等同 --hop 0.5 --ema 1 --hi 0.5 --lo 0.5)；"
+                    help="低延遲模式：每 0.5 秒輸出、不平滑 (等同 --hop 0.5 --ema 1 --hi 0.85 --lo 0.65)；"
                          "狀態可能較容易閃爍")
     ap.add_argument("--udp", help="把每筆結果以 JSON 送到 host:port，例如 127.0.0.1:9000")
     args = ap.parse_args()

@@ -67,7 +67,8 @@ scikit-learn 一律 1.9.1。這個 3.11 環境不需要 pygame-ce 或 shapely。
 ### 運作方式
 
 保留最近 N 秒（5 秒或 3 秒，由模型決定）的原始訊號，每隔 `--hop` 秒算一次 6 維特徵
-（5 個 log10 頻帶功率 + log10(Alpha/Gamma)），丟進模型得到 P(Focus)（0 到 1），再平滑並以遲滯判斷狀態。
+（5 個 log10 頻帶功率 + log10(Alpha/Gamma)），丟進模型得到 P(Focus)（0 到 1），再平滑，並依 P(Focus) 的走向判斷狀態
+（`--hi` / `--lo`，見下表）。
 第一筆輸出要等累積滿一個窗（3 或 5 秒）。
 
 ### 常用指令
@@ -79,7 +80,7 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 # 不開遊戲：在終端機按 Enter 做個人校正（每個狀態 40 秒）
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40
 
-# 不校正，直接用群體模型；低延遲模式（無遲滯，狀態較易閃爍，適合直接用 p_focus 做連續控制）
+# 不校正，直接用群體模型；低延遲模式（不平滑，狀態較易閃爍，適合直接用 p_focus 做連續控制）
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
 
 # 沒有頭戴裝置時，用錄好的檔案當串流測試 (--speed 0 = 不等待)
@@ -109,8 +110,8 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 | `--game-calibrate N` | 由遊戲視窗指揮的個人校正，各錄 N 秒；需要 `--udp`，不能和上面兩種校正同時用 | 0（不使用） |
 | `--hop` | 輸出間隔（秒） | 1.0 |
 | `--ema` | P(Focus) 指數平滑係數，1 = 不平滑 | 0.5 |
-| `--hi` / `--lo` | 遲滯門檻：≥hi 轉 Focus、≤lo 轉 Relax | 0.6 / 0.4 |
-| `--fast` | 低延遲模式，等同 `--hop 0.5 --ema 1 --hi 0.5 --lo 0.5`（狀態較易閃爍） | 關 |
+| `--hi` / `--lo` | 狀態門檻（看 P(Focus) 的走向）：下降且 ≤hi 轉 Relax、上升且 ≥lo 轉 Focus；高於 hi 一定是 Focus、低於 lo 一定是 Relax；第一筆 ≥hi 才算 Focus | 0.8 / 0.65 |
+| `--fast` | 低延遲模式，等同 `--hop 0.5 --ema 1 --hi 0.85 --lo 0.65`（不平滑，狀態較易閃爍） | 關 |
 | `--udp host:port` | 把每筆結果以 JSON 送出 | 不送 |
 
 ### 個人校正
