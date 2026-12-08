@@ -2,7 +2,7 @@
 
 import argparse
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from math import nextafter, inf
 from pathlib import Path
 
@@ -29,10 +29,12 @@ class GameApp:
     """
 
     def __init__(self, game: GameSimulation, *, force: ForceSource | None = None,
-                 brain: BrainSource | None = None, calibration: CalibrationFlow | None = None):
+                 brain: BrainSource | None = None, calibration: CalibrationFlow | None = None,
+                 cue: Callable[[str], None] | None = None):
         self.game = game
         self.input = CombinedInput(KeyboardCommands(), brain or KeyboardBrain(), force or KeyboardForce())
         self.calibration = calibration if calibration is not None and calibration.available else None
+        self._cue = cue or (lambda _: None)        # plays a calibration sound cue
         self.running = True
         self.help_open = False
         self.pause_reason = ""
@@ -69,6 +71,8 @@ class GameApp:
             elif action is Action.SKIP:
                 self.calibration.skip(now)
         self.calibration.update(now)
+        for cue in self.calibration.pop_cues():
+            self._cue(cue)
         return ()
 
     def _send_sample(self, timestamp: float):
@@ -188,6 +192,7 @@ _DEMO_KEYS = {
 
 def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | None, demo: bool,
         force: ForceSource | None = None, brain: BrainSource | None = None, key_hints: bool = False) -> int:
+    from .sound import Chimes
     from .view import GameView, WINDOW_SIZE
 
     app = None
@@ -205,7 +210,8 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
         game = GameSimulation(seed=seed)
         bands = tuple(level.min_strength for level in game.config.weapon.levels)
         calibration = CalibrationFlow.from_sources(force, brain, bands=bands)
-        app = GameApp(game, force=force, brain=brain, calibration=calibration)
+        chimes = Chimes(enabled=not headless and calibration.available)
+        app = GameApp(game, force=force, brain=brain, calibration=calibration, cue=chimes.play)
         view = GameView(screen, app.game.track, seed=seed, key_hints=key_hints)
         rendered = 0
         while app.running and (frames is None or rendered < frames):

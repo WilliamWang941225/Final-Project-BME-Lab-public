@@ -20,14 +20,14 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 
 個人校正 (選用，--calibrate 秒數)：先錄 Relax、再錄 Focus 各 N 秒 (建議 40 秒)，
 程式會訓練一個個人模型，與群體模型各占 50% 混合 (評估結果見 results_focus_relax.txt)。
-搭配遊戲時改用 --game-calibrate 秒數 (需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮，
-遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
+搭配遊戲時改用 --game-calibrate (預設每段 20 秒，需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮
+(放鬆閉眼、專注注視亮點)，遊戲每次開啟都從放鬆開始，遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
 
 範例 (在 repo 根目錄；--model 只寫檔名時，會到這個資料夾找)
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --speed 0
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
-  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --game-calibrate 40 --udp 127.0.0.1:9000
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --game-calibrate --udp 127.0.0.1:9000
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
 """
 import argparse
@@ -333,8 +333,10 @@ def main():
     ap.add_argument("--port", help="brainlink 序列埠，例如 COM5 或 /dev/rfcomm0")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--calibrate", type=float, default=0.0, help="即時個人校正：每個狀態錄幾秒 (建議 40；0=不校正)")
-    ap.add_argument("--game-calibrate", type=float, default=0.0, metavar="SECONDS",
-                    help="由遊戲視窗指揮的個人校正：每個狀態錄幾秒 (建議 40；需要 --udp)")
+    ap.add_argument("--game-calibrate", type=float, nargs="?", default=0.0, const=game_calib.DEFAULT_SECONDS,
+                    metavar="SECONDS",
+                    help=f"由遊戲視窗指揮的個人校正：每個狀態錄幾秒 (只寫 --game-calibrate = "
+                         f"{game_calib.DEFAULT_SECONDS:g} 秒；需要 --udp)")
     ap.add_argument("--calib-relax", help="replay 模式的 Relax 校正檔")
     ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
     ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")

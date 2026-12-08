@@ -62,8 +62,7 @@ STAGE_COLORS = {AttackStage.CHARGING: (168, 186, 180), AttackStage.CONE: AMBER, 
 SHAPE_COLORS = {AttackShape.CONE: AMBER, AttackShape.CIRCLE: TEAL}
 # Strength level bands run from cool to hot; more levels interpolate along these stops.
 LEVEL_RAMP = ((96, 168, 196), (116, 218, 174), (236, 214, 110), (255, 140, 96))
-STROOP_WORDS = (("紅", "RED", (238, 86, 86)), ("綠", "GREEN", (92, 206, 116)),
-                ("藍", "BLUE", (96, 150, 255)), ("黃", "YELLOW", (246, 214, 72)))
+DOT_LIGHT = (255, 250, 232)   # the focus calibration dot at full brightness
 
 # ---- left-hand ability effects --------------------------------------------------
 # Shield (Relax): a calm blue bubble of hex cells that breathes, warns by flickering and shatters.
@@ -97,13 +96,6 @@ def level_color(index: int, count: int):
     position = index / (count - 1) * (len(LEVEL_RAMP) - 1)
     low = min(int(position), len(LEVEL_RAMP) - 2)
     return mix(LEVEL_RAMP[low], LEVEL_RAMP[low + 1], position - low)
-
-
-def stroop_stimulus(index: int) -> tuple[int, int]:
-    """(word, ink) indices into ``STROOP_WORDS``; the ink never matches the word."""
-    word = (index * 7 + 3) % len(STROOP_WORDS)
-    ink = (word + 1 + (index // len(STROOP_WORDS)) % (len(STROOP_WORDS) - 1)) % len(STROOP_WORDS)
-    return word, ink
 
 
 @dataclass(frozen=True, slots=True)
@@ -1069,12 +1061,13 @@ class GameView:
                        center=True)
 
         middle = 330
-        if screen.visual == "fixation":
-            pygame.draw.circle(self.screen, TEXT, (640, middle - 20), 7)
-        elif screen.visual == "stroop":
-            word, ink = stroop_stimulus(screen.stimulus)
-            zh, en, _ = STROOP_WORDS[word]
-            self._text(self.label(zh, en), 640, middle - 62, 64, STROOP_WORDS[ink][2], bold=True, center=True)
+        if screen.visual == "eyes_closed":
+            self._closed_eye(640, middle - 30)
+        elif screen.visual == "dot":
+            # A still dot on a dark well; each dim is one fixed step darker and never recovers.
+            pygame.draw.circle(self.screen, (6, 16, 18), (640, middle - 20), 30)
+            level = max(0.0, min(1.0, screen.brightness))
+            pygame.draw.circle(self.screen, mix((6, 16, 18), DOT_LIGHT, level), (640, middle - 20), 11)
         elif screen.visual == "emg":
             for i, (name, level) in enumerate(screen.bars):
                 self._calibration_bar(pygame.Rect(400, middle - 52 + i * 40, 520, 18), self.label(*name), level, screen.bands)
@@ -1092,6 +1085,15 @@ class GameView:
             self._text(self.label(*screen.prompt), 640, 444, 19, INK, bold=True, center=True)
         hints = "    ·    ".join(self.label(*hint) for hint in (*screen.hints, ("Esc  離開", "Esc  Quit")))
         self._text(hints, 640, 488, 15, MUTED, center=True)
+
+    def _closed_eye(self, cx: int, cy: int):
+        """A closed eye: a downward lid curve with lashes (the relax step is recorded with eyes closed)."""
+        lid = pygame.Rect(cx - 44, cy - 26, 88, 44)
+        pygame.draw.arc(self.screen, TEXT, lid, pi + 0.25, 2 * pi - 0.25, 4)
+        for t in (-0.62, -0.31, 0.0, 0.31, 0.62):
+            a = 1.5 * pi + t                                  # points along the lower half of the lid
+            x, y = cx + 44 * cos(a), cy - 4 - 22 * sin(a)
+            pygame.draw.line(self.screen, TEXT, (x, y), (x + 9 * sin(t), y + 11), 3)
 
     def _calibration_bar(self, rect: pygame.Rect, name: str, level: float, bands: tuple[float, ...]):
         self._text(name, rect.x - 70, rect.y - 3, 18, TEXT, bold=True)

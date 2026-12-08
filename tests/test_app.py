@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -412,6 +413,40 @@ def test_c_recalibrates_and_pauses_a_running_game(calibrating):
     assert app.pause_reason == "manual"
 
 
+def test_calibration_cues_are_played_through_the_app(app):
+    class Beeping(FakeTask):
+        def __init__(self):
+            super().__init__()
+            self.cues = ["end"]
+
+        def pop_cues(self):
+            cues, self.cues = self.cues, []
+            return cues
+
+    played = []
+    app.calibration = CalibrationFlow([Beeping()])
+    app._cue = played.append
+    pump(app)
+    pump(app)
+    assert played == ["end"]
+
+
+def test_chimes_make_click_free_16_bit_tones_and_stay_silent_when_disabled():
+    from array import array
+    from rail_escape.sound import Chimes, TONES, tone
+
+    samples = array("h")
+    samples.frombytes(tone(TONES["end"], rate=8000))
+    assert len(samples) == int(8000 * 0.16) + int(8000 * 0.30)
+    assert abs(samples[0]) < 50 and abs(samples[-1]) < 500 and max(samples) > 10000
+    stereo = array("h")
+    stereo.frombytes(tone(((440.0, 0.01),), rate=8000, channels=2))
+    assert len(stereo) == 2 * 80 and stereo[10] == stereo[11]
+    chimes = Chimes(enabled=False)
+    assert not chimes.enabled
+    chimes.play("end")                                      # no device, no error
+
+
 def test_escape_quits_during_calibration(calibrating):
     app, _ = calibrating
     pump(app, press(pygame.K_ESCAPE))
@@ -433,12 +468,22 @@ def test_view_draws_the_calibration_screen(calibrating):
         view = GameView(screen, app.game.track, seed=7)
         view.draw(app.game.snapshot(), app.input.status(), ())
         plain = pygame.image.tobytes(screen, "RGB")
-        for visual in ("", "fixation", "stroop", "emg"):
+        drawn = {}
+        for visual in ("", "eyes_closed", "dot", "emg"):
             calibration = CalibrationScreen(("校正", "Calibration"), 2, 5, (("說明", "Instructions"),), None,
-                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, 3,
+                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, 0.6,
                                             ((("左手", "Left"), 0.6),), (0.05, 0.3, 0.5, 0.7), 1, 2)
             view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration, can_calibrate=True)
-            assert pygame.image.tobytes(screen, "RGB") != plain
+            drawn[visual] = pygame.image.tobytes(screen, "RGB")
+            assert drawn[visual] != plain
+        assert drawn["eyes_closed"] != drawn[""] and drawn["dot"] != drawn[""]
+        bright = CalibrationScreen(("校正", "Calibration"), 2, 2, (), visual="dot", brightness=1.0)
+        dim = replace(bright, brightness=0.34)
+        colours = []
+        for calibration in (bright, dim):
+            view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration)
+            colours.append(screen.get_at((640, 310)))
+        assert sum(colours[1][:3]) < sum(colours[0][:3])      # the dimmed dot is darker
     finally:
         pygame.font.quit()
 

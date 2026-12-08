@@ -18,7 +18,7 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 
 | 按鍵 | 操作 |
 | --- | --- |
-| `Space` | 開始、暫停或繼續 |
+| `Space` | 開始、暫停或繼續（校正畫面中：開始錄製；專注校正時：亮點變暗就按） |
 | `1` / `2` / `3` | Relax／Focus／Stroop：礦車快／中／慢（EEG 模式：`3` 強制 Stroop，`1`／`2` 交回腦波） |
 | 按住 `J`，再放開 | 右手武器：按住越久，扇形 → 圓形；放開才出招（太早放開不攻擊） |
 | 按住 `F`，再放開 | 左手：Relax 時為護盾，Focus／Stroop 時為加速；蓄力越久效果越長 |
@@ -73,7 +73,9 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 | `rail_escape/inputs/eeg_udp.py` | UDP 腦波來源（`--eeg udp`），接收 `realtime_focus.py` 的結果；不匯入 Pygame |
 | `rail_escape/inputs/factory.py` | 依 `--emg`／`--eeg` 參數建立力量／腦波來源 |
 | `rail_escape/signal_input/` | EMG（Arduino）與 EEG（BrainLink 專注／放鬆分類）訊號處理；說明見該資料夾的 `README.md`、`README_eeg.md` |
-| `rail_escape/calibration.py` | 遊戲視窗內的 EMG／EEG 校正流程（不匯入 Pygame） |
+| `rail_escape/calibration.py` | 遊戲視窗內的 EMG／EEG 校正流程，含與腦波程式的同步（不匯入 Pygame） |
+| `rail_escape/dot_task.py` | 專注校正的亮點變暗作業：排程、命中判定與命中率（不匯入 Pygame） |
+| `rail_escape/sound.py` | 校正提示音（閉眼放鬆結束的「嗶」聲）；沒有音效裝置時靜音 |
 | `rail_escape/view.py` | 等角森林畫面、鏡頭、HUD、校正畫面與視覺回饋 |
 | `rail_escape/app.py` | 視窗事件與固定步進遊戲迴圈 |
 
@@ -118,15 +120,19 @@ ForceSource ──────┘        └─> InputStatus ─> GameView（HUD
 # 終端機 A（只需設定一次）
 py -3.11 -m venv .venv-eeg
 .\.venv-eeg\Scripts\python.exe -m pip install -r requirements-eeg.txt
-# 終端機 A：個人校正（放鬆／專注各 40 秒）由遊戲視窗指揮，完成後開始送出結果（不要加 --fast，保留遲滯）
-.\.venv-eeg\Scripts\python.exe rail_escape\signal_input\realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <BrainLink COM 埠> --game-calibrate 40 --udp 127.0.0.1:9000
+# 終端機 A：個人校正（放鬆／專注各 20 秒）由遊戲視窗指揮，完成後開始送出結果（不要加 --fast，保留平滑）
+.\.venv-eeg\Scripts\python.exe rail_escape\signal_input\realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <BrainLink COM 埠> --game-calibrate --udp 127.0.0.1:9000
 
 # 終端機 B
 .\.venv\Scripts\python.exe run_game.py --eeg udp
 ```
 
-- `--game-calibrate` 時，校正步驟顯示在遊戲視窗：放鬆時注視中央的點，專注時看 Stroop 字並默念字的顏色；`S` 略過個人校正（用群體模型），`R` 從放鬆重錄。在遊戲中按 `C` 會請腦波程式重新校正。仍用舊的 `--calibrate`（終端機）也可以，遊戲會直接開始。
-- 分類器只分得出 Relax／Focus。EEG 模式下按 `3` 強制切到 **Stroop**，按 `1` 或 `2` 交回腦波控制；HUD 的來源名稱會顯示目前模式。
+- `--game-calibrate`（每段預設 20 秒，可寫 `--game-calibrate 30` 改長度）時，校正步驟顯示在遊戲視窗：
+  - **放鬆**：按 Space 後閉上眼睛 20 秒，錄完會「嗶」一聲提示睜眼。
+  - **專注**：注視畫面中央的亮點 20 秒。亮點會在隨機時間變暗共 6 次（變暗後不會再變亮），每次變暗後 1 秒內按 Space 算命中。命中率 = 命中 ÷（6 + 誤按次數），低於 80% 時只重測專注這一段；達標後才建立個人模型。
+  - Stroop 不校正。`S` 略過個人校正（用群體模型），`R` 從放鬆重錄。
+  - 遊戲每次開啟都會先請腦波程式從放鬆重新開始（畫面顯示「與腦波程式同步中…」），所以上一個遊戲視窗留下的半套校正不會沿用。在遊戲中按 `C` 也會請腦波程式重新校正。仍用舊的 `--calibrate`（終端機）也可以，遊戲偵測到後會直接開始。
+- 分類器只分得出 Relax／Focus（判斷方式：P(Focus) 下降且 ≤ hi 轉 Relax、上升且 ≥ lo 轉 Focus，見 `README_eeg.md`）。EEG 模式下按 `3` 強制切到 **Stroop**，按 `1` 或 `2` 交回腦波控制；HUD 的來源名稱會顯示目前模式（按鍵提示只在 `--keyboard-assist` 顯示）。
 - 還沒收到資料、超過 2 秒沒有更新，或分類程式回報訊號無效（電極接觸不良）時，遊戲不會開始或以「訊號中斷」暫停。
 - 跨受試者準確率約 70%，個人校正後約 78%（見 `README_eeg.md` 第 9 節），難度設計要能容忍判斷錯誤；隨時可改回 `--eeg keyboard`。
 - 不接頭戴裝置也能測試整條路徑：終端機 A 改用 `--source replay --file <512 Hz 單欄 txt>`，在遊戲的 `.venv` 安裝 `requirements-eeg.txt` 即可執行。

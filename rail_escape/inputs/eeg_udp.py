@@ -3,7 +3,7 @@
 Run the classifier in another terminal (its own Python 3.11 env for a real
 BrainLink headset, see rail_escape/signal_input/README_eeg.md):
 
-    python rail_escape/signal_input/realtime_focus.py --source brainlink --port <COM> --game-calibrate 40 --udp 127.0.0.1:9000
+    python rail_escape/signal_input/realtime_focus.py --source brainlink --port <COM> --game-calibrate --udp 127.0.0.1:9000
 
 With ``--game-calibrate`` the relax / focus calibration is driven from the game
 window (``calibration_task``); packets of type "calibration" carry its status.
