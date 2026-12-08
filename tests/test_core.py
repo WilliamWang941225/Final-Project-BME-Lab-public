@@ -588,7 +588,9 @@ def test_possession_cancels_a_left_hand_charge():
 
 
 def test_spawn_deterministic_single_type_and_leaves_reaction_time():
-    config = GameConfig(spawn_interval=0.1)
+    # The demo route only spawns inside its pressure windows, so use the old open route.
+    track = Track(((0, 0), (22, 0), (34, 8), (56, 8), (68, 20), (88, 20), (110, 35)))
+    config = GameConfig(spawn_interval=0.1, track=track)
     games = [GameSimulation(config, seed=11) for _ in range(2)]
     for game in games:
         sample(game, 0)

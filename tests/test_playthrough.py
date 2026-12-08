@@ -39,7 +39,7 @@ def test_relaxed_player_can_finish_with_the_weapon_and_boost():
     game.apply_input(InputFrame(0.0, BrainState.RELAX, 0.0, 0.0))
     assert game.start()
     attacks = boosts = 0
-    for tick in range(1, 7201):
+    for tick in range(1, 12001):    # 200 s: the bot needs about 157 s on the redesigned route
         snapshot = game.snapshot()
         if snapshot.phase in (GamePhase.WON, GamePhase.LOST):
             break

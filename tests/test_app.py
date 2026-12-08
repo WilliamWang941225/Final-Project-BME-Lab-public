@@ -169,15 +169,18 @@ def test_focus_loss_without_weapon_held_allows_resume(app):
     assert app.game.snapshot().phase is GamePhase.RUNNING
 
 
-def test_observed_release_casts_before_catchup_can_end_game(app):
+def test_last_moment_release_knocks_back_the_chaser(app):
     app.game = GameSimulation(GameConfig(spawn_interval=None, monster_speed=2.3, monster_initial_s=9.0, v_focus=2.2))
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 54)
     before = app.game.snapshot()
     assert ready_to_strike(before.right)
     assert before.chase_gap == pytest.approx(0.91)
+    # The release is cast before the catch check, and an attack that reaches the chaser saves the player.
     events = pump(app, release(pygame.K_j), elapsed=0.12)
-    assert [event.kind for event in events] == [EventKind.ATTACK, EventKind.LOST]
+    assert [event.kind for event in events] == [EventKind.ATTACK, EventKind.CHASER_HIT]
+    assert app.game.snapshot().phase is GamePhase.RUNNING
+    assert app.game.snapshot().chase_gap > before.chase_gap
     assert events[0].area.origin == before.cart_pos
     assert app.game.snapshot().stats.shots == 1
 
