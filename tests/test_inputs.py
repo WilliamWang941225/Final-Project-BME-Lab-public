@@ -89,19 +89,21 @@ def test_hardware_strength_charges_and_casts_without_weapon_keys(app, emg):
     assert app.game.snapshot().stats.shots == 1
 
 
-def test_left_hand_ability_follows_the_hardware_brain_state(app, emg):
-    pump(app, *tap(pygame.K_1), *tap(pygame.K_SPACE))
-    emg.left = 0.8
-    hold(app, 10)
-    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD
-    assert app.game.snapshot().left.locked
+def test_left_hand_uses_fog_accumulated_during_preparation(app, emg):
     pump(app, *tap(pygame.K_2))
-    hold(app, 60)
-    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD     # locked at the press
+    hold(app, 220)
+    prepared = app.game.snapshot()
+    assert prepared.fog >= 0.60
+    assert prepared.left.kind is UtilityWeapon.SHIELD
+    pump(app, *tap(pygame.K_SPACE))
+    emg.left = 0.8
+    hold(app, 30)
+    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD
+    assert not app.game.snapshot().left.locked
     emg.left = 0.0
     hold(app, 2)
     assert app.game.snapshot().shield_remaining > 0
-    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD     # still the running effect
+    assert app.game.snapshot().left.locked
 
 
 def test_signal_loss_pauses_and_resume_needs_reconnection_and_rest(app, emg):

@@ -11,6 +11,9 @@ from .calibration import CalibrationScreen
 from .geometry import AttackArea, AttackShape, Position, Track
 from .inputs import InputStatus
 from .model import (
+    DEMO_FOURTH_SECTION_S, DEMO_STATION_S, DEMO_THIRD_SECTION_ENTRY, DEMO_TRACK,
+    AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, UtilityWeapon,
+    WeaponPhase, WeaponSnapshot,
     UTILITY_WEAPONS, AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot,
     UtilityWeapon, WeaponPhase, WeaponSnapshot,
 )
@@ -20,13 +23,18 @@ WINDOW_SIZE = (1280, 720)
 WORLD = pygame.Rect(0, 0, 1280, 533)
 CAMERA_HEADING_DEG = -20.0
 CAMERA_PITCH_DEG = 15  # degrees(asin(15 / 35))
+CAMERA_SIN = sin(radians(CAMERA_HEADING_DEG))
+CAMERA_COS = cos(radians(CAMERA_HEADING_DEG))
+PITCH_SCALE = sin(radians(CAMERA_PITCH_DEG))
+FOREST_CELL_SIZE = 12
 PIXELS_PER_UNIT = 40
 MAX_FOG_PIXELS_PER_UNIT = 100
 FLOOR_TILE_SIZE = 3
 FOG_CLEAR_DISTANCE = 3.0
 FOG_OPAQUE_DISTANCE = 10.0
 FOG_BASE_OPACITY = 0.25
-FOG_NEAR_FACTOR = 0.35
+FOG_MAX_OPACITY = 0.88
+FOG_NEAR_FACTOR = 0.18
 FOG_COLOR = (245, 248, 250)
 TEXT = (232, 247, 238)
 MUTED = (155, 185, 176)
@@ -37,7 +45,16 @@ PURPLE = (217, 150, 254)
 PANEL = (15, 34, 36)
 BORDER = (49, 80, 74)
 INK = (8, 20, 25)
-FLOOR = ((30, 58, 51), (28, 54, 49), (27, 53, 47), (32, 60, 52), (29, 56, 50))
+FLOOR = ((42, 68, 62), (40, 64, 60), (39, 63, 58), (44, 70, 63), (41, 66, 61))
+# Ground offset and fog color, ordered by the route's five sections.
+ZONE_PALETTES = (
+    ((-5, -10, 7), (201, 216, 235)),     # cool blue woodland
+    ((8, -2, -5), (220, 232, 222)),     # muted fern green
+    ((12, 2, -1), (224, 236, 226)),     # slightly brighter recovery stretch
+    ((14, -10, -13), (202, 207, 186)),    # damp stone and old moss
+    ((14, 3, -10), (232, 225, 206)),     # muted amber near the exit
+)
+ZONE_BLEND_DISTANCE = 10.0
 HEADER_MODE_WIDTH = 280   # input-source line under the title; the progress label starts at x=333
 BRAIN_GUIDE_WIDTH = 400   # caption under the brain-state buttons, inside the right panel
 
@@ -135,6 +152,41 @@ class GameView:
         self._boost_before = 0.0
         self._last_elapsed = 0.0
         self._forest = self._plant_forest(Random(seed))
+        self._forest_cells: dict[tuple[int, int], list[int]] = {}
+        for index, prop in enumerate(self._forest):
+            x, y = prop.pos
+            right = -x * CAMERA_SIN + y * CAMERA_COS
+            forward = x * CAMERA_COS + y * CAMERA_SIN
+            cell = (floor(right / FOREST_CELL_SIZE), floor(forward / FOREST_CELL_SIZE))
+            self._forest_cells.setdefault(cell, []).append(index)
+        self._zones = ()
+        self._landmarks: list[tuple[Position, str]] = []
+        self._cliff: list[tuple[Position, float]] = []
+        if track == DEMO_TRACK:
+            self._zones = (track.project((114, 6)), track.project((121, 100)),
+                           track.project(DEMO_THIRD_SECTION_ENTRY), DEMO_FOURTH_SECTION_S)
+            second, rest, third, fourth = self._zones
+            rock_rng = Random(seed + 617)
+            for distance in range(3, int(fourth - third) - 2, 4):
+                s = third + distance
+                x, y = track.position_at(s)
+                dx, dy = track.tangent_at(s)
+                offset = rock_rng.uniform(3.2, 4.5)
+                height = rock_rng.uniform(52, 94)
+                self._cliff.append(((x + offset * dy, y - offset * dx), height))
+            for s, lateral, kind in (
+                (39, 2.0, "dim_lantern"), (second + 11, -2.1, "snag"),
+                (second + 32, 2.4, "snag"), (rest + 12, 2.1, "dim_lantern"),
+                (third + 7, 2.1, "grave"),
+                (third + 10, 2.7, "leaning_grave"), (third + 15, 2.2, "grave"),
+                (third + 46, 2.4, "leaning_grave"), (third + 63, 2.1, "grave"),
+                (DEMO_STATION_S, -2.8, "station"),
+                (fourth + 12, 2.3, "stones"),
+                (track.length - 9, -2.1, "lantern"),
+            ):
+                x, y = track.position_at(s)
+                dx, dy = track.tangent_at(s)
+                self._landmarks.append(((x - lateral * dy, y + lateral * dx), kind))
         self._cart_surface = pygame.Surface((100, 90), pygame.SRCALPHA)
         self._track_offsets = self._track_normals()
         self._fog_layer = pygame.Surface(WORLD.size, pygame.SRCALPHA)
@@ -173,15 +225,12 @@ class GameView:
         dx = pos[0] - self.camera[0]
         dy = pos[1] - self.camera[1]
 
-        heading = radians(CAMERA_HEADING_DEG)
-        pitch = radians(CAMERA_PITCH_DEG)
-
-        right = -dx * sin(heading) + dy * cos(heading)
-        forward = dx * cos(heading) + dy * sin(heading)
+        right = -dx * CAMERA_SIN + dy * CAMERA_COS
+        forward = dx * CAMERA_COS + dy * CAMERA_SIN
 
         return (
             round(450 + self.pixels_per_unit * right),
-            round(301 - self.pixels_per_unit * sin(pitch) * forward - z),
+            round(301 - self.pixels_per_unit * PITCH_SCALE * forward - z),
         )
 
     def _visible(self, x: int, y: int, margin: int) -> bool:
@@ -190,6 +239,14 @@ class GameView:
     def _plant_forest(self, rng: Random) -> list[Prop]:
         xs, ys = zip(*self.track.points)
         props = []
+        demo = self.track == DEMO_TRACK
+        if demo:
+            rest_start = self.track.project((121, 100))
+            third_start = self.track.project(DEMO_THIRD_SECTION_ENTRY)
+            corridor_min_x = self.track.position_at(rest_start)[0] - 12
+            corridor_max_x = self.track.position_at(DEMO_FOURTH_SECTION_S)[0] + 12
+            station_x, station_y = self.track.position_at(DEMO_STATION_S)
+            station_dx, station_dy = self.track.tangent_at(DEMO_STATION_S)
         for x in range(floor(min(xs)) - 30, ceil(max(xs)) + 31, 3):
             for y in range(floor(min(ys)) - 30, ceil(max(ys)) + 31, 3):
                 pos = x + rng.uniform(-1.1, 1.1), y + rng.uniform(-1.1, 1.1)
@@ -197,7 +254,24 @@ class GameView:
                 if distance < 1.45:
                     continue
                 kind = rng.randrange(6) if distance > 2.5 else rng.randrange(2)
-                props.append(Prop(pos, rng.uniform(0.76, 1.39), kind))
+                size = rng.uniform(0.76, 1.39)
+                if demo and distance < 12 and corridor_min_x <= pos[0] <= corridor_max_x:
+                    rail_s = self.track.project(pos)
+                    pattern = (x * 17) ^ (y * 31)
+                    if rest_start <= rail_s < third_start and kind >= 2 and pattern % 4 != 0:
+                        kind = 0
+                    elif third_start <= rail_s < DEMO_FOURTH_SECTION_S and distance > 1.65:
+                        if kind < 2 and pattern % 4 != 0:
+                            kind = 2 + pattern % 4
+                        if kind >= 2:
+                            size *= 1.10
+                if demo and kind >= 2 and abs(pos[0] - station_x) < 20 and abs(pos[1] - station_y) < 20:
+                    dx, dy = pos[0] - station_x, pos[1] - station_y
+                    along = dx * station_dx + dy * station_dy
+                    across = -dx * station_dy + dy * station_dx
+                    if -17 < along < 15 and -10 < across < 6:
+                        kind = 0
+                props.append(Prop(pos, size, kind))
         return props
 
     def _floor_tiles(self):
@@ -213,25 +287,79 @@ class GameView:
                     continue
                 yield i, j, (x + size / 2, y + size / 2), tile
 
-    def _terrain(self, tiles):
-        self.screen.fill(FLOOR[1], WORLD)
+    def _visible_forest(self, margin: int) -> list[tuple[Prop, int, int]]:
+        x, y = self.camera
+        right = -x * CAMERA_SIN + y * CAMERA_COS
+        forward = x * CAMERA_COS + y * CAMERA_SIN
+        scale = self.pixels_per_unit
+        margin += 1  # Include points that round onto the visible pixel range.
+        left = floor((right + (-margin - 450) / scale) / FOREST_CELL_SIZE)
+        rightmost = floor((right + (WORLD.width + margin - 450) / scale) / FOREST_CELL_SIZE)
+        back = floor((forward + (301 - WORLD.height - margin) / (scale * PITCH_SCALE)) / FOREST_CELL_SIZE)
+        front = floor((forward + (301 + margin) / (scale * PITCH_SCALE)) / FOREST_CELL_SIZE)
+        indices = [index for i in range(left, rightmost + 1) for j in range(back, front + 1)
+                   for index in self._forest_cells.get((i, j), ())]
+        visible = []
+        for index in sorted(indices):
+            prop = self._forest[index]
+            px, py = self._project(prop.pos)
+            if self._visible(px, py, margin - 1):
+                visible.append((prop, px, py))
+        return visible
+
+    def _zone_colors(self, cart_s: float):
+        if not self._zones:
+            return FLOOR, FOG_COLOR
+        second, rest, third, fourth = self._zones
+        transitions = (
+            (second, second + ZONE_BLEND_DISTANCE),
+            (rest, rest + ZONE_BLEND_DISTANCE),
+            ((rest + third) / 2, third),
+            (fourth, fourth + ZONE_BLEND_DISTANCE),
+        )
+        index = 0
+        for start, end in transitions:
+            if cart_s < end:
+                break
+            index += 1
+        tint, fog = ZONE_PALETTES[index]
+        if index < len(transitions):
+            blend = max(0.0, (cart_s - start) / (end - start))
+            next_tint, next_fog = ZONE_PALETTES[index + 1]
+            tint = tuple(round(a + (b - a) * blend) for a, b in zip(tint, next_tint))
+            fog = tuple(round(a + (b - a) * blend) for a, b in zip(fog, next_fog))
+        # Use the original neutral fog as the base, with a small tint for each area.
+        fog = tuple(round(base + 0.25 * (local - base)) for base, local in zip(FOG_COLOR, fog))
+        floor = tuple(tuple(channel + round(0.5 * shift) for channel, shift in zip(color, tint))
+                      for color in FLOOR)
+        return floor, fog
+
+    def _terrain(self, tiles, forest: list[tuple[Prop, int, int]], floor):
+        self.screen.fill(floor[1], WORLD)
         for i, j, _, tile in tiles:
-            shade = (i * 13 ^ j * 19 ^ self.seed) % len(FLOOR)
-            pygame.draw.polygon(self.screen, FLOOR[shade], tile)
-            if shade == 0:
-                pygame.draw.polygon(self.screen, FLOOR[2], [tile[0], tile[1], tile[3]])
+            shade = (i * 13 ^ j * 19 ^ self.seed) % len(floor)
+            pygame.draw.polygon(self.screen, floor[shade], tile)
         zoom = self.pixels_per_unit / PIXELS_PER_UNIT
-        for prop in self._forest:
-            x, y = self._project(prop.pos)
+        for prop, x, y in forest:
             if not self._visible(x, y, round(90 * zoom)):
                 continue
             if prop.kind >= 2:
                 size = prop.size * zoom
                 pygame.draw.ellipse(self.screen, (19, 41, 38),
                                     (x - 23 * zoom, y - 9 * zoom, 64 * size, 20 * size))
-            elif prop.kind == 0:
-                for dx, dy in ((-6, 1), (1, 4), (9, 0)):
-                    pygame.draw.line(self.screen, (58, 101, 78), (x + dx, y + dy), (x + dx - 3, y + dy - 7), 2)
+
+    def _draw_cliff(self):
+        zoom = self._actor_zoom()
+        for i, ((a, a_height), (b, b_height)) in enumerate(zip(self._cliff, self._cliff[1:])):
+            base_a, base_b = self._project(a), self._project(b)
+            if not (self._visible(*base_a, 260) or self._visible(*base_b, 260)):
+                continue
+            top_a = (base_a[0] - 9, base_a[1] - round(a_height * zoom))
+            top_b = (base_b[0] - 9, base_b[1] - round(b_height * zoom))
+            face = (68, 75, 75) if i % 2 else (72, 79, 79)
+            pygame.draw.polygon(self.screen, face, (base_a, base_b, top_b, top_a))
+            pygame.draw.line(self.screen, (109, 119, 120), top_a, top_b, 2)
+            pygame.draw.line(self.screen, (48, 56, 57), top_a, base_a, 2)
 
     def _track_normals(self) -> list[pygame.Vector2]:
         points = [pygame.Vector2(point) for point in self.track.points]
@@ -242,9 +370,9 @@ class GameView:
             normals.append(joined / max(0.35, joined.dot(first)))
         return [*normals, edge_normals[-1]]
 
-    def _draw_fog(self, snapshot: GameSnapshot, tiles) -> None:
+    def _draw_fog(self, snapshot: GameSnapshot, tiles, fog_color) -> None:
         self._fog_layer.fill((0, 0, 0, 0))
-        max_opacity = FOG_BASE_OPACITY + (1.0 - FOG_BASE_OPACITY) * snapshot.fog
+        max_opacity = FOG_BASE_OPACITY + (FOG_MAX_OPACITY - FOG_BASE_OPACITY) * snapshot.fog
         transition_width = FOG_OPAQUE_DISTANCE - FOG_CLEAR_DISTANCE
         cart_x, cart_y = snapshot.cart_pos
         half = FLOOR_TILE_SIZE / 2
@@ -257,7 +385,7 @@ class GameView:
             farthest = hypot(dx + half, dy + half)
             if farthest <= FOG_CLEAR_DISTANCE or nearest >= FOG_OPAQUE_DISTANCE:
                 factor = FOG_NEAR_FACTOR if farthest <= FOG_CLEAR_DISTANCE else 1.0
-                pygame.draw.polygon(self._fog_layer, (*FOG_COLOR, round(255 * max_opacity * factor)), tile)
+                pygame.draw.polygon(self._fog_layer, (*fog_color, round(255 * max_opacity * factor)), tile)
                 continue
 
             for i in range(subdivisions):
@@ -269,7 +397,7 @@ class GameView:
                     opacity = max_opacity * (FOG_NEAR_FACTOR + (1.0 - FOG_NEAR_FACTOR) * blend)
                     corners = ((x0, y0), (x0 + size, y0), (x0 + size, y0 + size), (x0, y0 + size))
                     points = [self._project(point) for point in corners]
-                    pygame.draw.polygon(self._fog_layer, (*FOG_COLOR, round(255 * opacity)), points)
+                    pygame.draw.polygon(self._fog_layer, (*fog_color, round(255 * opacity)), points)
 
         self.screen.blit(self._fog_layer, WORLD.topleft)
 
@@ -308,20 +436,24 @@ class GameView:
         s = prop.size * zoom
         pygame.draw.polygon(self.screen, (79, 74, 53), ((x - 4 * zoom, y), (x + 5 * zoom, y + zoom),
                              (x + 4 * zoom, y - 43 * s), (x - 3 * zoom, y - 43 * s)))
+        tree_tints = ((-3, -1, 1), (2, 0, -2), (-1, -2, -1), (1, 2, 0), (0, -1, 2))
+        tree_x, tree_y = prop.pos
+        tint_key = (round(tree_x * 13) * 17) ^ (round(tree_y * 13) * 31)
+        r, g, b = tree_tints[tint_key % len(tree_tints)]
         for level in range(3):
             width, height = (30 - level * 5) * s, (27 + level * 19) * s
             peak = (x, y - height - 39 * s)
             left, middle, right = (x - width, y - height), (x + 1, y - height + 8 * s), (x + width, y - height)
-            bright = (44 + (prop.kind - 2) * 7 + level * 6, 94 + level * 9, 73 + level * 5)
+            bright = (44 + (prop.kind - 2) * 7 + level * 6 + r, 94 + level * 9 + g, 73 + level * 5 + b)
             shade = (bright[0] - 16, bright[1] - 22, bright[2] - 12)
             pygame.draw.polygon(self.screen, bright, (peak, left, middle))
             pygame.draw.polygon(self.screen, shade, (peak, middle, right))
-            pygame.draw.aaline(self.screen, (80, 128, 96), peak, left)
+            pygame.draw.aaline(self.screen, (80 + r, 124 + g, 94 + b), peak, left)
 
     def _actor_zoom(self) -> float:
         return (self.pixels_per_unit / PIXELS_PER_UNIT) ** 0.5
 
-    def _cart(self, x: int, y: int, slowed: bool):
+    def _cart(self, x: int, y: int, slowed: bool, forward: Position, gaze: Position):
         anchor_x, anchor_y = x, y
         zoom = self._actor_zoom()
         surface = self._cart_surface
@@ -341,39 +473,124 @@ class GameView:
         pygame.draw.line(surface, TEAL, (x - 17, y - 39), (x + 14, y - 44), 6)
         pygame.draw.circle(surface, (211, 155, 113), (x + 2, y - 54), 11)
         pygame.draw.arc(surface, (231, 182, 105), (x - 11, y - 69, 26, 25), 0.0, pi, 8)
-        pygame.draw.line(surface, (231, 182, 105), (x - 10, y - 54), (x + 17, y - 54), 4)
-        pygame.draw.circle(surface, (255, 219, 135), (x + 16, y - 58), 4)
-        pygame.draw.circle(surface, PURPLE if slowed else AMBER, (x + 39, y - 23), 5)
+        gaze_x = gaze[0] if forward[0] >= 0 else -gaze[0]
+        brim_x = x + round(15 * gaze_x)
+        pygame.draw.line(surface, (231, 182, 105), (x + 2, y - 54), (brim_x, y - 54), 4)
+        pygame.draw.circle(surface, (255, 219, 135), (brim_x, y - 58 + round(3 * gaze[1])), 4)
+        if forward[0] < 0:
+            surface = pygame.transform.flip(surface, True, False)
+            x = surface.get_width() - 1 - x
         if zoom != 1:
             size = tuple(round(dimension * zoom) for dimension in surface.get_size())
             surface = pygame.transform.smoothscale(surface, size)
         self.screen.blit(surface, (anchor_x - round(x * zoom), anchor_y - round(y * zoom)))
+        nose = (anchor_x + round(36 * zoom * forward[0]),
+                anchor_y - round(22 * zoom) + round(14 * zoom * forward[1]))
+        pygame.draw.circle(self.screen, PURPLE if slowed else AMBER, nose, round(5 * zoom))
         self._text(self.label("礦車", "CART"), anchor_x + 1, anchor_y - round(95 * zoom), 15, TEXT, bold=True, center=True)
 
-    def _monster(self, x: int, y: int):
-        pygame.draw.ellipse(self.screen, (11, 26, 30), (x - 45, y - 10, 91, 27))
+    def _monster(self, x: int, y: int, facing: Position, *, decoy: bool = False, staggered: bool = False):
+        if not decoy:
+            pygame.draw.ellipse(self.screen, (11, 26, 30), (x - 45, y - 10, 91, 27))
         body = [(x - 44, y - 10), (x - 37, y - 40), (x - 25, y - 78), (x - 8, y - 65),
                 (x + 14, y - 71), (x + 27, y - 85), (x + 34, y - 53), (x + 47, y - 14),
                 (x + 26, y - 7), (x + 11, y - 19), (x - 6, y + 5), (x - 20, y - 11)]
-        pygame.draw.polygon(self.screen, (20, 25, 38), body)
-        pygame.draw.lines(self.screen, (67, 57, 77), True, body, 3)
-        pygame.draw.line(self.screen, PURPLE, (x - 9, y - 50), (x + 2, y - 46), 4)
-        pygame.draw.line(self.screen, PURPLE, (x + 14, y - 47), (x + 26, y - 54), 4)
+        fill = (45, 40, 57) if decoy else (20, 25, 38)
+        outline = (118, 99, 142) if decoy else (67, 57, 77)
+        pygame.draw.polygon(self.screen, fill, body)
+        pygame.draw.lines(self.screen, outline, True, body, 3)
+        eye_x = x + round(12 * facing[0])
+        eye_y = y - 50 + round(5 * facing[1])
+        eyes = AMBER if staggered else PURPLE
+        pygame.draw.line(self.screen, eyes, (eye_x - 16, eye_y - 3), (eye_x - 5, eye_y + 1), 4)
+        pygame.draw.line(self.screen, eyes, (eye_x + 5, eye_y + 1), (eye_x + 16, eye_y - 3), 4)
+        if decoy:
+            return
         self._text(self.label("追逐者", "CHASER"), x, y - 109, 15, PURPLE, bold=True, center=True)
 
     def _ghost(self, x: int, y: int, elapsed: float, ghost_id: int):
-        accent = GHOST
+        cloth = (170, 187, 189)
         zoom = self._actor_zoom()
         bob = round(4 * zoom * sin(4 * elapsed + ghost_id))
         pygame.draw.ellipse(self.screen, (15, 34, 41),
                             (x - 20 * zoom, y - 5 * zoom, 40 * zoom, 11 * zoom))
         y += bob
         outline = ((-16, -29), (16, -29), (15, -9), (6, -13), (0, -6), (-7, -13), (-16, -10))
-        pygame.draw.polygon(self.screen, accent,
-                            [(x + dx * zoom, y + dy * zoom) for dx, dy in outline])
-        pygame.draw.ellipse(self.screen, accent, (x - 16 * zoom, y - 47 * zoom, 32 * zoom, 32 * zoom))
-        for dx in (-5, 6):
-            pygame.draw.circle(self.screen, INK, (x + round(dx * zoom), y - round(31 * zoom)), round(3 * zoom))
+        pygame.draw.polygon(self.screen, cloth, [(x + dx * zoom, y + dy * zoom) for dx, dy in outline])
+        pygame.draw.ellipse(self.screen, cloth, (x - 16 * zoom, y - 47 * zoom, 32 * zoom, 32 * zoom))
+        for dx in (-6, 6):
+            pygame.draw.ellipse(self.screen, INK,
+                                (x + round((dx - 4) * zoom), y - round(37 * zoom),
+                                 round(8 * zoom), round(12 * zoom)))
+
+    def _station(self, center: Position):
+        dx, dy = self.track.tangent_at(DEMO_STATION_S)
+        zoom = self._actor_zoom()
+
+        def point(along: float, across: float, height: float = 0.0):
+            return self._project((center[0] + dx * along - dy * across,
+                                  center[1] + dy * along + dx * across), z=height * zoom)
+
+        deck = [point(-11, -1.45), point(11, -1.45), point(11, 1.45), point(-11, 1.45)]
+        pygame.draw.polygon(self.screen, (79, 74, 66), deck)
+        pygame.draw.lines(self.screen, (146, 133, 105), True, deck, 2)
+        pygame.draw.line(self.screen, (196, 172, 127), deck[3], deck[2], max(2, round(2 * zoom)))
+        for along in (-9, -4.5, 0, 4.5, 9):
+            for across in (-1.05, 1.05):
+                pygame.draw.line(self.screen, (71, 63, 56), point(along, across),
+                                 point(along, across, 63), max(2, round(3 * zoom)))
+
+        near = point(-10, 1.35, 62), point(10, 1.35, 62)
+        ridge = point(-10, 0, 83), point(10, 0, 83)
+        far = point(-10, -1.35, 62), point(10, -1.35, 62)
+        pygame.draw.polygon(self.screen, (77, 82, 78), (*near, ridge[1], ridge[0]))
+        pygame.draw.polygon(self.screen, (51, 57, 56), (*far, ridge[1], ridge[0]))
+        pygame.draw.line(self.screen, (184, 179, 153), *ridge, max(2, round(2 * zoom)))
+        pygame.draw.line(self.screen, (212, 184, 124), *near, max(3, round(3 * zoom)))
+        sign_x, sign_y = point(0, 1.38, 64)
+        sign = pygame.Rect(0, 0, round(68 * zoom), round(23 * zoom))
+        sign.midtop = (sign_x, sign_y)
+        pygame.draw.rect(self.screen, (55, 49, 42), sign, border_radius=3)
+        pygame.draw.rect(self.screen, (212, 184, 124), sign, width=1, border_radius=3)
+        self._text(self.label("車站", "STATION"), sign.centerx, sign.top + round(3 * zoom),
+                   round(13 * zoom), (241, 224, 175), bold=True, center=True)
+        for along in (-7, 0, 7):
+            px, py = point(along, 1.18, 48)
+            pygame.draw.circle(self.screen, (161, 140, 101), (px, py), max(2, round(3 * zoom)))
+
+    def _landmark(self, x: int, y: int, kind: str):
+        zoom = self._actor_zoom()
+
+        def point(dx, dy):
+            return x + round(dx * zoom), y + round(dy * zoom)
+
+        if kind in ("lantern", "dim_lantern"):
+            pygame.draw.line(self.screen, (52, 43, 40), point(0, 0), point(-2, -50), 4)
+            pygame.draw.line(self.screen, (68, 59, 50), point(-2, -50), point(9, -50), 3)
+            dim = kind == "dim_lantern"
+            halo = (70, 65, 54) if dim else (94, 69, 43)
+            flame = (163, 147, 117) if dim else (231, 166, 84)
+            pygame.draw.circle(self.screen, halo, point(9, -43), round((7 if dim else 10) * zoom))
+            pygame.draw.circle(self.screen, flame, point(9, -43), round((3 if dim else 4) * zoom))
+        elif kind == "snag":
+            pygame.draw.polygon(self.screen, (48, 43, 49), [point(*p) for p in
+                                ((-7, 0), (6, 0), (3, -68), (-3, -84), (-5, -42))])
+            for a, b in (((-3, -49), (-22, -68)), ((0, -42), (18, -61)), ((1, -60), (10, -81))):
+                pygame.draw.line(self.screen, (61, 55, 62), point(*a), point(*b), 3)
+        elif kind in ("grave", "leaning_grave"):
+            lean = 5 if kind == "leaning_grave" else 0
+            pygame.draw.ellipse(self.screen, (62, 61, 49), (*point(-13, -4),
+                                round(28 * zoom), round(9 * zoom)))
+            stone = [point(-7, 0), point(-7 + lean, -23), point(-2 + lean, -30),
+                     point(4 + lean, -30), point(9 + lean, -24), point(9, 0)]
+            pygame.draw.polygon(self.screen, (105, 109, 91), stone)
+            pygame.draw.lines(self.screen, (64, 69, 56), True, stone, 2)
+            for height in (-20, -15):
+                pygame.draw.line(self.screen, (74, 83, 79), point(-3 + lean, height), point(5 + lean, height))
+        else:
+            for dx, dy, size in ((0, 0, 13), (-6, -6, 9), (2, -11, 7)):
+                pygame.draw.polygon(self.screen, (101, 99, 85), [point(*p) for p in
+                                    ((dx-size, dy), (dx-4, dy-9), (dx+5, dy-8), (dx+size, dy))])
 
     def _finish(self, posts: tuple[tuple[int, int], tuple[int, int]]):
         (x1, y1), (x2, y2) = posts
@@ -386,19 +603,47 @@ class GameView:
         self._text(self.label("森林出口", "EXIT"), (x1 + x2) // 2, (y1 + y2) // 2 - 105,
                    18, TEAL, bold=True, center=True)
 
-    def _draw_actors(self, snapshot: GameSnapshot):
+    def _screen_direction(self, origin: Position, target: Position) -> Position:
+        x, y = self._project(origin)
+        tx, ty = self._project(target)
+        length = hypot(tx - x, ty - y)
+        return ((tx - x) / length, (ty - y) / length) if length else (0.0, 0.0)
+
+    def _draw_actors(self, snapshot: GameSnapshot, forest: list[tuple[Prop, int, int]]):
         actors: list[tuple[int, Callable[[], None]]] = []
-        zoom = self.pixels_per_unit / PIXELS_PER_UNIT
-        for prop in self._forest:
-            x, y = self._project(prop.pos)
-            if prop.kind and self._visible(x, y, round(110 * zoom)):
+        for prop, x, y in forest:
+            if prop.kind:
                 actors.append((y, lambda x=x, y=y, prop=prop: self._tree_or_rock(x, y, prop)))
 
         x, y = self._project(snapshot.cart_pos)
-        actors.append((y, lambda x=x, y=y: self._cart(x, y, snapshot.slow_remaining > 0)))
+        forward = self._screen_direction(self.track.position_at(snapshot.cart_s - 0.6),
+                                         self.track.position_at(snapshot.cart_s + 0.6))
+        gaze_target = self.track.position_at(snapshot.cart_s + 2.0)
+        if snapshot.bend_stopped:
+            gaze_target = snapshot.monster_pos
+        elif snapshot.bend_marker is not None:
+            gaze_target = snapshot.bend_marker
+        elif snapshot.bend_decoy is not None:
+            gaze_target = snapshot.bend_decoy
+        for effect in reversed(self._effects):
+            if effect.event.kind is EventKind.ATTACK and effect.event.pos != snapshot.cart_pos:
+                gaze_target = effect.event.pos or gaze_target
+                break
+        gaze = self._screen_direction(snapshot.cart_pos, gaze_target)
+        actors.append((y, lambda x=x, y=y: self._cart(x, y, snapshot.slow_remaining > 0, forward, gaze)))
         x, y = self._project(snapshot.monster_pos)
         if self._visible(x, y, 100):
-            actors.append((y, lambda x=x, y=y: self._monster(x, y)))
+            facing = self._screen_direction(snapshot.monster_pos, snapshot.cart_pos)
+            actors.append((y, lambda x=x, y=y: self._monster(x, y, facing, staggered=snapshot.chaser_staggered)))
+        if snapshot.bend_marker is not None:
+            mx, my = self._project(snapshot.bend_marker)
+            pulse = round(3 * (1 + sin(snapshot.elapsed * 7)))
+            pygame.draw.ellipse(self.screen, (114, 75, 31), (mx - 13 - pulse, my - 5, 26 + 2 * pulse, 10))
+            pygame.draw.ellipse(self.screen, AMBER, (mx - 8, my - 3, 16, 6))
+        if snapshot.bend_decoy is not None:
+            x, y = self._project(snapshot.bend_decoy)
+            decoy_facing = self._screen_direction(snapshot.bend_decoy, snapshot.cart_pos)
+            actors.append((y, lambda x=x, y=y: self._monster(x, y, decoy_facing, decoy=True)))
         for ghost in snapshot.ghosts:
             x, y = self._project(ghost.pos)
             if self._visible(x, y, round(51 * self._actor_zoom()) + 29):
@@ -412,6 +657,13 @@ class GameView:
             x, y = finish
             posts = self._project((x - 1.35 * dy, y + 1.35 * dx)), self._project((x + 1.35 * dy, y - 1.35 * dx))
             actors.append((fy, lambda: self._finish(posts)))
+        for pos, kind in self._landmarks:
+            x, y = self._project(pos)
+            if kind == "station":
+                if abs(snapshot.cart_s - DEMO_STATION_S) < 45:
+                    actors.append((y, lambda pos=pos: self._station(pos)))
+            elif self._visible(x, y, 110):
+                actors.append((y, lambda x=x, y=y, kind=kind: self._landmark(x, y, kind)))
         for _, draw in sorted(actors, key=lambda actor: actor[0]):
             draw()
 
@@ -785,7 +1037,7 @@ class GameView:
             pygame.draw.line(self.screen, TEXT, (x, rect.y - 4), (x, rect.bottom + 3), 2)
 
     def _ability_card(self, rect: pygame.Rect, ability: AbilitySnapshot, keyboard: bool):
-        """Left hand: one ability named by the brain state (locked while charging or active) and one cycle bar."""
+        """Left hand: the fog-selected ability and one cycle bar."""
         title, accent = ABILITY_STYLE[ability.kind]
         x = rect.x
         self._panel(rect)
@@ -951,10 +1203,19 @@ class GameView:
             return
         self._soft_layer.fill((5, 17, 19, 153))
         self.screen.blit(self._soft_layer, (0, 0))
-        self._panel(pygame.Rect(270, 124, 740, 324), (14, 34, 37), radius=19)
-        pygame.draw.rect(self.screen, TEAL, (602, 146, 76, 4), border_radius=2)
-
         phase = snapshot.phase
+        scale = 1.0 + 0.25 * snapshot.fog if phase is GamePhase.WAITING and not help_open else 1.0
+        panel = pygame.Rect(0, 0, round(740 * scale), round(324 * scale))
+        panel.center = (640, 286)
+
+        def y_at(y: int) -> int:
+            return panel.centery + round((y - 286) * scale)
+
+        self._panel(panel, (14, 34, 37), radius=round(19 * scale))
+        accent = pygame.Rect(0, y_at(146), round(76 * scale), round(4 * scale))
+        accent.centerx = panel.centerx
+        pygame.draw.rect(self.screen, TEAL, accent, border_radius=round(2 * scale))
+
         calibrate = self.label("   ·   C 重新校正", "   ·   C recalibrate") if can_calibrate else ""
         keys = self.key_hints
         if help_open:
@@ -1011,25 +1272,28 @@ class GameView:
             ]
             prompt = self.label("R  重新開始", "R  Restart")
 
-        self._text(title, 640, 164, 39, bold=True, center=True)
+        self._text(title, panel.centerx, y_at(164), round(39 * scale), bold=True, center=True)
         for i, line in enumerate(lines):
-            self._text(line, 640, 226 + i * 31, 18, MUTED, center=True)
+            self._text(line, panel.centerx, y_at(226 + i * 31), round(18 * scale), MUTED, center=True)
         ready = inputs.neutral or help_open or phase in (GamePhase.WON, GamePhase.LOST)
         if not ready:
             prompt = self._blocked_prompt(inputs)
-        pygame.draw.rect(self.screen, TEAL if ready else (44, 70, 64), (493, 381, 294, 44), border_radius=10)
-        self._text(prompt, 640, 391, 19, INK if ready else TEXT, bold=True, center=True)
+        button = pygame.Rect(0, y_at(381), round(294 * scale), round(44 * scale))
+        button.centerx = panel.centerx
+        pygame.draw.rect(self.screen, TEAL if ready else (44, 70, 64), button, border_radius=round(10 * scale))
+        self._text(prompt, panel.centerx, y_at(391), round(19 * scale),
+                   INK if ready else TEXT, bold=True, center=True)
 
     def _force_help(self, inputs: InputStatus) -> list[str]:
         if inputs.force.source.keyboard and self.key_hints:
             return [
                 self.label("J   右手武器：按住越久，扇形 → 圓形；放開攻擊", "J   Right-hand weapon: hold for cone → circle, release to strike."),
-                self.label("F   左手：Relax 為護盾，Focus／Stroop 為加速", "F   Left hand: shield in Relax, boost in Focus / Stroop."),
+                self.label("F   左手：高霧切護盾，低霧切加速", "F   Left hand: shield in high fog, boost in low fog."),
                 self.label("Q / E   調整左手力量       U / O   調整右手力量", "Q / E   Left force down/up       U / O   Right force down/up"),
             ]
         return [
             self.label("右手用力：越久由扇形變圓形，平均力量決定範圍", "Right hand: hold for cone → circle; mean strength sets the range."),
-            self.label("左手用力：Relax 為護盾，Focus／Stroop 為加速", "Left hand: shield in Relax, boost in Focus / Stroop."),
+            self.label("左手用力：高霧切護盾，低霧切加速", "Left hand: shield in high fog, boost in low fog."),
             self.label(f"力量來源：{inputs.force.source.name}", f"Strength source: {inputs.force.source.name}"),
         ]
 
@@ -1129,11 +1393,15 @@ class GameView:
         self._effects.extend(Effect(event, snapshot.elapsed) for event in events if event.kind in EFFECT_LIFE)
         self.screen.set_clip(WORLD)
         tiles = list(self._floor_tiles())
-        self._terrain(tiles)
+        forest = self._visible_forest(round(110 * self.pixels_per_unit / PIXELS_PER_UNIT))
+        floor, fog_color = self._zone_colors(snapshot.cart_s)
+        self._terrain(tiles, forest, floor)
+        if self._cliff:
+            self._draw_cliff()
         self._draw_track()
         self._world_effects(snapshot)
-        self._draw_actors(snapshot)
-        self._draw_fog(snapshot, tiles)
+        self._draw_actors(snapshot, forest)
+        self._draw_fog(snapshot, tiles, fog_color)
         self._ability_air(snapshot)
         self._world_callouts(snapshot)
         if calibration is None:

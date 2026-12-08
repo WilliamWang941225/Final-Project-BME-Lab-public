@@ -383,24 +383,24 @@ def test_left_hand_also_charges_when_its_cooldown_ends_mid_hold():
     sample(game, 1.20, left=1, brain=BrainState.RELAX)
     sample(game, 1.40, left=1, brain=BrainState.RELAX)
     left = game.snapshot().left
-    assert left.kind is UtilityWeapon.SHIELD and left.locked
-    assert left.charge == pytest.approx(0.2 / UTILITY_WEAPONS[UtilityWeapon.SHIELD].charge_time)
+    assert left.kind is UtilityWeapon.BOOST and not left.locked
+    assert left.charge == pytest.approx(0.2 / boost.charge_time)
 
 
 # ---- left hand -------------------------------------------------------------------
 
 @pytest.mark.parametrize("brain, kind", [
-    (BrainState.RELAX, UtilityWeapon.SHIELD),
+    (BrainState.RELAX, UtilityWeapon.BOOST),
     (BrainState.FOCUS, UtilityWeapon.BOOST),
     (BrainState.STROOP, UtilityWeapon.BOOST),
 ])
-def test_brain_state_picks_the_left_hand_ability(brain, kind):
+def test_left_hand_uses_boost_in_low_fog(brain, kind):
     game = running()
     sample(game, 0.01, brain=brain)
     assert game.snapshot().left.kind is kind and not game.snapshot().left.locked
     hold(game, 0.05, 0.80, left=1, brain=brain)
     left = game.snapshot().left
-    assert (left.phase, left.kind, left.locked) == (WeaponPhase.CHARGING, kind, True)
+    assert (left.phase, left.kind, left.locked) == (WeaponPhase.CHARGING, kind, False)
     definition = UTILITY_WEAPONS[kind]
     target = game.config.speed_for(brain) * definition.charge_speed_multiplier
     assert game.snapshot().target_speed == pytest.approx(target)
@@ -426,15 +426,38 @@ def test_brain_state_picks_the_left_hand_ability(brain, kind):
     assert (game.snapshot().shield_reach, game.snapshot().boost_strength) == (0, 0)
 
 
-def test_left_hand_ability_is_locked_when_the_charge_starts():
+def test_fog_switch_preserves_charge_and_casts_the_new_ability():
     game = running()
-    hold(game, 0.05, 0.30, left=1, brain=BrainState.RELAX)
-    hold(game, 0.35, 0.80, left=1, brain=BrainState.FOCUS)
-    assert game.snapshot().left.kind is UtilityWeapon.SHIELD
-    sample(game, 0.85, brain=BrainState.FOCUS)
+    hold(game, 0.05, 0.30, left=1)
+    charge = game.snapshot().left.charge
+    game.step(4)
+    left = game.snapshot().left
+    assert left.kind is UtilityWeapon.SHIELD
+    assert left.phase is WeaponPhase.CHARGING
+    assert left.charge == pytest.approx(charge)
+    sample(game, 0.35)
     game.step(0)
     assert game.snapshot().shield_remaining > 0
     assert game.snapshot().boost_remaining == 0
+
+    sample(game, 0.40, brain=BrainState.RELAX)
+    game.step(3)
+    assert game.snapshot().fog <= 0.45
+    assert game.snapshot().left.kind is UtilityWeapon.BOOST
+
+
+def test_waiting_fog_carries_into_the_round_without_advancing_the_world():
+    game = GameSimulation()
+    before = game.snapshot()
+    hold(game, 0.0, 3.5)
+    prepared = game.snapshot()
+    assert prepared.fog >= 0.60
+    assert prepared.left.kind is UtilityWeapon.SHIELD
+    assert (prepared.elapsed, prepared.cart_s, prepared.monster_s) == (
+        before.elapsed, before.cart_s, before.monster_s
+    )
+    assert game.start()
+    assert game.snapshot().fog == prepared.fog
 
 
 def test_left_hand_release_below_min_charge_does_nothing():
@@ -446,7 +469,7 @@ def test_left_hand_release_below_min_charge_does_nothing():
     assert game.snapshot().boost_remaining == 0
 
 
-def test_fog_no_longer_gates_either_hand():
+def test_high_fog_allows_both_hands_to_charge():
     game = running()
     game.step(5)
     assert game.snapshot().fog >= 0.6
@@ -565,7 +588,9 @@ def test_possession_cancels_a_left_hand_charge():
 
 
 def test_spawn_deterministic_single_type_and_leaves_reaction_time():
-    config = GameConfig(spawn_interval=0.1)
+    # The demo route only spawns inside its pressure windows, so use the old open route.
+    track = Track(((0, 0), (22, 0), (34, 8), (56, 8), (68, 20), (88, 20), (110, 35)))
+    config = GameConfig(spawn_interval=0.1, track=track)
     games = [GameSimulation(config, seed=11) for _ in range(2)]
     for game in games:
         sample(game, 0)

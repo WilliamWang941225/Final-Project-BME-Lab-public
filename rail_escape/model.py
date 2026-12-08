@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from math import hypot, inf, sqrt
+from random import Random
 from numbers import Real
 from sys import float_info
 
@@ -50,6 +52,9 @@ class EventKind(str, Enum):
     ATTACK = "attack"
     BANISH = "banish"
     SPAWN = "spawn"
+    BEND_STOP = "bend_stop"
+    CHASER_APPROACH = "chaser_approach"
+    CHASER_HIT = "chaser_hit"
     POSSESSION = "possession"
     DESPAWN = "despawn"
     SHIELD = "shield"       # the left hand released a shield (pos: the cart)
@@ -59,6 +64,10 @@ class EventKind(str, Enum):
 
 
 GHOST_TAG = "ghost"
+SLOW_GHOST_TAG = "slow_ghost"
+GHOST_SPEED_MULTIPLIER_RANGE = (0.75, 1.1)
+POSSESSION_FOG_GAIN = 0.1
+POSSESSION_FOG_DURATION = 3.0
 
 
 def finite_number(value: object) -> bool:
@@ -188,7 +197,180 @@ UTILITY_WEAPONS = {
 }
 
 
-DEMO_TRACK = Track(((0, 0), (22, 0), (34, 8), (56, 8), (68, 20), (88, 20), (110, 35)))
+def _rounded_route(points: tuple[Position, ...], trim: float = 3.5, *,
+                   corner_trims: dict[Position, float] | None = None) -> Track:
+    corner_trims = corner_trims or {}
+    route = [points[0]]
+    for previous, corner, following in zip(points, points[1:], points[2:]):
+        in_x, in_y = previous[0] - corner[0], previous[1] - corner[1]
+        out_x, out_y = following[0] - corner[0], following[1] - corner[1]
+        incoming = hypot(in_x, in_y)
+        outgoing = hypot(out_x, out_y)
+        corner_trim = min(corner_trims.get(corner, trim), 0.24 * min(incoming, outgoing))
+        before = corner_trim / incoming
+        after = corner_trim / outgoing
+        for i in range(9):
+            t = i / 8
+            a, b = before * (1 - t) ** 2, after * t ** 2
+            route.append((corner[0] + a * in_x + b * out_x, corner[1] + a * in_y + b * out_y))
+    route.append(points[-1])
+    return Track(tuple(route))
+
+
+def _zigzag_burst(start: Position, end: Position, *, turns: int, offset: float, seed: int, slow_legs: tuple[int, ...], scale: float = 0.78, random = 0.14) -> tuple[Position, ...]:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = hypot(dx, dy)
+    nx, ny = -dy / length, dx / length
+    points = [start]
+    rng = Random(seed)
+    for index in range(1, turns + 1):
+        fraction = (index + rng.uniform(-random, random)) / (turns + 1)
+        amplitude = offset * rng.uniform(0.84, 1.16)
+        lateral = amplitude if index % 2 else -amplitude
+        points.append((start[0] + fraction * dx + lateral * nx,
+                       start[1] + fraction * dy + lateral * ny))
+    points.append(end)
+
+    # Preserve the angle of slow legs and distribute the removed displacement
+    # among the other legs so the burst keeps its original endpoints.
+    legs = [(bx - ax, by - ay) for (ax, ay), (bx, by) in zip(points, points[1:])]
+    reduction = 0.30
+    other_count = len(legs) - len(slow_legs)
+    extra_x = reduction * sum(legs[i][0] for i in slow_legs) / other_count
+    extra_y = reduction * sum(legs[i][1] for i in slow_legs) / other_count
+    shortened = [start]
+    for i, (dx, dy) in enumerate(legs[:-1]):
+        if i in slow_legs:
+            dx, dy = dx * (1 - reduction), dy * (1 - reduction)
+        else:
+            dx, dy = dx + extra_x, dy + extra_y
+        x, y = shortened[-1]
+        shortened.append((x + dx, y + dy))
+    shortened.append(end)
+    # Compress around the midpoint to tighten the burst without moving it along the course.
+    center_x, center_y = (start[0] + end[0]) / 2, (start[1] + end[1]) / 2
+    return tuple((center_x + scale * (x - center_x), center_y + scale * (y - center_y))
+                 for x, y in shortened)
+
+
+WARMUP_BEND = (22.5, 0.30)
+WARMUP_ZIGZAG = _zigzag_burst((34, 0), (45, 0), turns=2, offset=1.0, seed=8, slow_legs=(), scale = 1.0)
+FIRST_ZIGZAG = _zigzag_burst((71, 0.5), (99, 11), turns=5, offset=2.0, seed=12, slow_legs=(1, 3, 5), scale = 0.6, random = 0.5)
+SECOND_ENTRY_ZIGZAG = _zigzag_burst((114.9, 18), (116.2, 36), turns=4, offset=1.35, seed=14, slow_legs=(2,))
+SECOND_ZIGZAG = _zigzag_burst((119.36, 78), (120.63, 95), turns=3, offset=1.8, seed=3, slow_legs=(2,))
+# The recovery stretch has an intermediate heading, then turns into combat.
+DEMO_THIRD_SECTION_ENTRY = (163, 134)
+DEMO_TRACK = _rounded_route(((0, 0), WARMUP_BEND, *WARMUP_ZIGZAG, *FIRST_ZIGZAG, (114, 6), *SECOND_ENTRY_ZIGZAG, *SECOND_ZIGZAG, (121, 100),
+                             DEMO_THIRD_SECTION_ENTRY, (275, 100.8), (281.25, 215.0857142857)),
+                            trim=8.0, corner_trims=dict.fromkeys(
+                                FIRST_ZIGZAG[1:-1] + SECOND_ENTRY_ZIGZAG[1:-1] + SECOND_ZIGZAG[1:-1], 0.35))
+OPENING_DECOY_POS = (115.0, 6.0)
+OPENING_DECOY_S = DEMO_TRACK.project(OPENING_DECOY_POS)
+
+DEMO_THIRD_SECTION_S = DEMO_TRACK.project(DEMO_THIRD_SECTION_ENTRY)
+DEMO_FOURTH_SECTION_S = DEMO_TRACK.project((275, 100.8))
+DEMO_STATION_S = DEMO_THIRD_SECTION_S + 0.60 * (DEMO_FOURTH_SECTION_S - DEMO_THIRD_SECTION_S)
+
+# Track distances for scripted ghosts on the demo route.
+WARMUP_GHOST_POINTS = (28.0, 56.0)
+SLOW_GHOST_SPACING = 7
+SLOW_GHOST_MIN_SPAWN_INTERVAL = 0.35
+SLOW_GHOST_SECTION_MARGIN = 8
+SLOW_GHOST_LEAD_RANGE = (5.2, 10.2)
+SLOW_GHOST_LATERAL_RANGE = (4.5, 6.2)
+SLOW_GHOST_CLOSE_SPAWN_CHANCE = 0.7
+SLOW_GHOST_CLOSE_CONTACT_MARGIN = (0.10, 0.42)
+SLOW_GHOST_MIN_SPEED_MULTIPLIER = 0.65
+SLOW_GHOST_STATION_CLEARANCE = 10.0
+SLOW_GHOST_LATERAL_OFFSETS = (3.6, -3.6, 4.5, -4.5)
+SLOW_GHOST_PROJECTED_AHEAD = (2.0, 8.0)
+SLOW_GHOST_MIN_TRACK_DISTANCE = 3.2
+SLOW_GHOST_CONTACT_CLEARANCE = 2.0
+INTERCEPT_GHOST_EVERY = 10
+
+PREPARATION_FOG_MIN = 0.00
+PREPARATION_FOG_MAX = 0.70
+FOG_RATE = {BrainState.RELAX: -0.30, BrainState.FOCUS: 0.18, BrainState.STROOP: 0.0}
+FOURTH_SECTION_FOG_CLEAR_RATE = 0.025
+STATION_DWELL = 5.0
+STATION_BRAKE = 0.85
+STATION_DEPART_ACCEL = 0.85
+STATION_DEPART_RAMP = 4.0
+PREPARATION_FOG_RATE = {BrainState.RELAX: -0.65, BrainState.FOCUS: 0.45, BrainState.STROOP: 0.0}
+HIGH_FOG_THRESHOLD = 0.60
+LOW_FOG_THRESHOLD = 0.45
+
+# Each spawn window defines start distance, span, and a multiplier of spawn_interval.
+# The first window opens after the scripted warmup ghosts.
+DEMO_SECOND_SECTION_S = DEMO_TRACK.project((114, 6))
+DEMO_RECOVERY_SECTION_S = DEMO_TRACK.project((121, 100))
+DEMO_SECTION_BOUNDARIES = (0.0, DEMO_SECOND_SECTION_S, DEMO_RECOVERY_SECTION_S,
+                           DEMO_THIRD_SECTION_S, DEMO_FOURTH_SECTION_S, DEMO_TRACK.length)
+DEMO_FIRST_PRESSURE_S = 84.0
+DEMO_PRESSURE_WINDOWS = (
+    (DEMO_FIRST_PRESSURE_S, DEMO_SECOND_SECTION_S - DEMO_FIRST_PRESSURE_S - 10, 5.0),
+    (DEMO_SECOND_SECTION_S + 5, DEMO_RECOVERY_SECTION_S - DEMO_SECOND_SECTION_S - 9, 2.0),
+    (DEMO_RECOVERY_SECTION_S + 3, DEMO_THIRD_SECTION_S - DEMO_RECOVERY_SECTION_S - 6, 2.2),
+    (DEMO_THIRD_SECTION_S, DEMO_FOURTH_SECTION_S - DEMO_THIRD_SECTION_S - 6, 1.55),
+    (DEMO_FOURTH_SECTION_S, DEMO_TRACK.length - DEMO_FOURTH_SECTION_S - 12, 1.45),
+)
+
+
+@dataclass(slots=True)
+class StationStop:
+    pending: bool
+    depart_at: float | None = None
+
+    def dwell_remaining(self, elapsed: float) -> float:
+        return max(0.0, self.depart_at - elapsed) if self.depart_at is not None else 0.0
+
+    def speed_limit(self, cart_s: float, elapsed: float) -> float:
+        if self.dwell_remaining(elapsed) > 0:
+            return 0.0
+        if self.pending:
+            return sqrt(2 * STATION_BRAKE * max(0.0, DEMO_STATION_S - cart_s))
+        return inf
+
+    def acceleration(self, default: float, cart_s: float, elapsed: float,
+                     speed: float, target: float) -> float:
+        if self.pending and target < speed and target == self.speed_limit(cart_s, elapsed):
+            default = min(default, STATION_BRAKE)
+        if self.depart_at is not None and elapsed < self.depart_at + STATION_DEPART_RAMP:
+            default = min(default, STATION_DEPART_ACCEL)
+        return default
+
+    def time_to_arrive(self, cart_s: float, speed: float) -> float:
+        if self.pending and speed > 0:
+            return (DEMO_STATION_S - cart_s) / speed
+        return inf
+
+    def arrive(self, elapsed: float) -> None:
+        self.pending = False
+        self.depart_at = elapsed + STATION_DWELL
+
+
+def running_fog_delta(brain: BrainState, gap: float, elapsed: float, dt: float,
+                      last_possession: float | None, clearing: bool) -> float:
+    pressure = max(0.0, min(1.0, (12.0 - gap) / 9.0))
+    rate = FOG_RATE[brain] + 0.12 * pressure
+    possession_gain = 0.0
+    if last_possession is not None:
+        effect_end = last_possession + POSSESSION_FOG_DURATION
+        active_time = max(0.0, min(elapsed, effect_end) - max(elapsed - dt, last_possession))
+        possession_gain = active_time * POSSESSION_FOG_GAIN / POSSESSION_FOG_DURATION
+    delta = rate * dt + possession_gain
+    return min(delta, -FOURTH_SECTION_FOG_CLEAR_RATE * dt) if clearing else delta
+
+
+def resolve_fog(fog: float, delta: float, phase: GamePhase,
+                ability: UtilityWeapon) -> tuple[float, UtilityWeapon]:
+    low, high = (PREPARATION_FOG_MIN, PREPARATION_FOG_MAX) if phase is GamePhase.WAITING else (0.0, 1.0)
+    fog = max(low, min(high, fog + delta))
+    if fog >= HIGH_FOG_THRESHOLD:
+        ability = UtilityWeapon.SHIELD
+    elif fog <= LOW_FOG_THRESHOLD:
+        ability = UtilityWeapon.BOOST
+    return fog, ability
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,11 +384,16 @@ class GameConfig:
     cart_accel: float = 3.0
     monster_speed: float = 3
     catch_distance: float = 0.9
+    chaser_hit_radius: float = field(default=0.5, kw_only=True)
+    chaser_knockback: float = field(default=1.5, kw_only=True)
+    chaser_stagger_time: float = field(default=0.65, kw_only=True)
     cart_radius: float = 0.7
-    ghost_speed: float = 1.7
+    ghost_speed: float = 1.87
+    slow_ghost_speed: float = field(default=0.308, kw_only=True)
     ghost_radius: float = 0.3
     spawn_interval: float | None = 1.8  #3.6
-    max_ghosts: int = 0 #4
+    max_ghosts: int = 15
+    max_slow_ghosts: int = field(default=15, kw_only=True)
     spawn_attempts: int = 40
     spawn_track_distance: float = 1.6
     spawn_lateral_max: float = 3.4
@@ -226,8 +413,8 @@ class GameConfig:
         positions = (self.monster_initial_s, self.cart_initial_s)
         nonnegative = (
             *positions, self.v_relax, self.v_focus, self.v_stroop, self.cart_accel, self.monster_speed,
-            self.catch_distance, self.ghost_speed, self.reaction_time, self.press_confirm,
-            self.spawn_track_distance,
+            self.catch_distance, self.ghost_speed, self.slow_ghost_speed, self.reaction_time, self.press_confirm,
+            self.spawn_track_distance, self.chaser_hit_radius, self.chaser_knockback, self.chaser_stagger_time,
         )
         positive = (
             self.cart_radius, self.ghost_radius, self.spawn_lateral_max, self.spawn_ahead_min,
@@ -244,6 +431,8 @@ class GameConfig:
             raise ValueError("Spawn interval needs positive seconds or None")
         if type(self.max_ghosts) is not int or self.max_ghosts < 0:
             raise ValueError("Maximum ghosts must be a nonnegative integer")
+        if type(self.max_slow_ghosts) is not int or self.max_slow_ghosts < 0:
+            raise ValueError("Maximum slow ghosts must be a nonnegative integer")
         if type(self.spawn_attempts) is not int or self.spawn_attempts < 1:
             raise ValueError("Spawn attempts must be a positive integer")
         if self.spawn_ahead_min > self.spawn_ahead_max or self.spawn_track_distance > self.spawn_lateral_max:
@@ -254,6 +443,13 @@ class GameConfig:
             raise ValueError("The right hand needs a staged weapon definition")
         if self.press_confirm > self.weapon.cone_time:
             raise ValueError("Press confirmation must fit within the weapon's cone time")
+
+    @property
+    def ghost_spawn_min_separation(self) -> float:
+        fastest_cart = max(self.v_relax, self.v_focus, self.v_stroop)
+        fastest_ghost = self.ghost_speed * GHOST_SPEED_MULTIPLIER_RANGE[1]
+        reaction_window = self.reaction_time + self.weapon.cone_time
+        return self.cart_radius + self.ghost_radius + (fastest_cart + fastest_ghost) * reaction_window
 
     def speed_for(self, brain: BrainState) -> float:
         if brain is BrainState.RELAX:
@@ -346,6 +542,10 @@ class GameSnapshot:
     boost_remaining: float = 0.0
     shield_remaining: float = 0.0
     last_possession_s: float | None = None
+    bend_marker: Position | None = None
+    bend_decoy: Position | None = None
+    bend_stopped: bool = False
+    chaser_staggered: bool = False
     shield_reach: float = 0.0       # world radius around the cart centre that the active shield covers
     boost_strength: float = 0.0     # extra speed (u/s) of the active boost
 
