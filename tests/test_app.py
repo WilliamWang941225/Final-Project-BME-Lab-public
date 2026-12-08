@@ -443,13 +443,40 @@ def test_view_draws_the_calibration_screen(calibrating):
         pygame.font.quit()
 
 
+def test_clean_hud_is_the_default_and_keyboard_assist_adds_key_hints(app, monkeypatch):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        drawn = {}
+        for hints in (False, True):
+            texts = []
+            original = view_module.GameView._text
+            monkeypatch.setattr(view_module.GameView, "_text",
+                                lambda self, text, *a, **k: (texts.append(text), original(self, text, *a, **k)))
+            view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7, key_hints=hints)
+            for help_open in (False, True):
+                view.draw(app.game.snapshot(), app.input.status(), (), help_open=help_open, can_calibrate=True)
+            drawn[hints] = " | ".join(texts)
+            monkeypatch.setattr(view_module.GameView, "_text", original)
+        clean, assist = drawn[False], drawn[True]
+        for gameplay_key in ("J", "F", "1  Relax", "Q / E", "1 / 2 / 3"):
+            assert re.search(rf"(^|[\s|]){re.escape(gameplay_key)}([\s:：|]|$)", assist), gameplay_key
+            assert not re.search(rf"(^|[\s|]){re.escape(gameplay_key)}([\s:：|]|$)", clean), gameplay_key
+        for setting_key in ("Space", "R ", "C ", "H ", "Esc"):     # setting keys stay in both modes
+            assert setting_key in clean and setting_key in assist
+    finally:
+        pygame.font.quit()
+
+
 def test_launcher_headless_renders_exactly_requested_frames_from_another_cwd():
     project = Path(__file__).resolve().parents[1]
     screenshot = project / ".work" / f"app-smoke-{uuid4().hex}.png"
     command = [sys.executable, "-B", str(project / "run_game.py"), "--headless"]
     try:
         result = subprocess.run(
-            [*command, "--frames", "13", "--screenshot", str(screenshot), "--seed", "19", "--demo"],
+            [*command, "--frames", "13", "--screenshot", str(screenshot), "--seed", "19", "--demo", "--keyboard-assist"],
             cwd=project.parent, capture_output=True, timeout=20,
             text=True, encoding="utf-8", env={**os.environ, "PYGAME_HIDE_SUPPORT_PROMPT": "1"},
         )

@@ -100,10 +100,17 @@ class Effect:
 
 
 class GameView:
-    def __init__(self, screen: pygame.Surface, track: Track, seed: int):
+    """``key_hints`` (keyboard-assist mode) shows the gameplay keys F / J / 1-3 / Q-E / U-O.
+
+    Without it (the default) only the setting keys Space / R / C / H / Esc and the
+    calibration keys appear on screen; the gameplay keys still work.
+    """
+
+    def __init__(self, screen: pygame.Surface, track: Track, seed: int, *, key_hints: bool = False):
         self.screen = screen
         self.track = track
         self.seed = seed
+        self.key_hints = key_hints
         self.camera = (0.0, 0.0)
         self.pixels_per_unit = PIXELS_PER_UNIT
         self._soft_layer = pygame.Surface(WORLD.size, pygame.SRCALPHA)
@@ -477,7 +484,8 @@ class GameView:
             # Long source names (ports, EEG mode hints) must not run into the progress bar;
             # shorten the names, never the connection state.
             room = HEADER_MODE_WIDTH - self._font(14).size(state)[0]
-            mode = self._fit(f"{inputs.force.source.name} · {inputs.brain.name}", 14, room) + state
+            names = f"{inputs.force.source.label(self.key_hints)} · {inputs.brain.label(self.key_hints)}"
+            mode = self._fit(names, 14, room) + state
         self._text(mode, 41, 55, 14, mode_color)
         self._text(self.label("沿軌道前往出口", "ROUTE TO EXIT"), 333, 31, 15, MUTED)
         self._text(f"{snapshot.progress:.0%}", 700, 26, 21, TEAL, bold=True)
@@ -501,9 +509,20 @@ class GameView:
         self._text(self.label(*phases[snapshot.phase]), 1169, 40, 16, TEAL, bold=True, center=True)
 
     # ---- HUD: graphical hand cards ------------------------------------------------
-    def _key_badge(self, x: int, y: int, key: str, accent):
+    def _hand_badge(self, x: int, y: int, key: str, accent, *, left: bool):
+        """The hand's key letter in keyboard-assist mode, otherwise a fist glyph."""
         pygame.draw.rect(self.screen, accent, (x, y, 37, 32), border_radius=7)
-        self._text(key, x + 18, y + 3, 21, INK, bold=True, center=True)
+        if self.key_hints:
+            self._text(key, x + 18, y + 3, 21, INK, bold=True, center=True)
+            return
+        fist = pygame.Rect(x + 10, y + 7, 17, 15)
+        pygame.draw.rect(self.screen, INK, (x + 14, fist.bottom - 2, 9, 7))          # wrist
+        pygame.draw.rect(self.screen, INK, fist, border_radius=5)
+        for i in (1, 2, 3):                                                            # finger gaps
+            gx = fist.x + round(i * fist.width / 4)
+            pygame.draw.line(self.screen, accent, (gx, fist.y + 1), (gx, fist.y + 6), 1)
+        thumb_x = fist.right - 1 if left else fist.x - 4                              # thumb toward the body
+        pygame.draw.rect(self.screen, INK, (thumb_x, fist.y + 7, 5, 8), border_radius=2)
 
     def _shield_icon(self, cx: int, cy: int, color):
         outline = [(cx - 11, cy - 12), (cx, cy - 15), (cx + 11, cy - 12), (cx + 10, cy + 2), (cx, cy + 14), (cx - 10, cy + 2)]
@@ -546,7 +565,7 @@ class GameView:
         x = rect.x
         self._panel(rect)
         busy = ability.phase is WeaponPhase.COOLDOWN and not ability.active_remaining
-        self._key_badge(x + 15, rect.y + 14, "F", mix(accent, PANEL, 0.55) if busy else accent)
+        self._hand_badge(x + 15, rect.y + 14, "F", mix(accent, PANEL, 0.55) if busy else accent, left=True)
         icon = self._shield_icon if ability.kind is UtilityWeapon.SHIELD else self._boost_icon
         icon(x + 76, rect.y + 30, accent)
         name = self.label(*title)
@@ -660,7 +679,7 @@ class GameView:
         cooling = weapon.phase is WeaponPhase.COOLDOWN
         # Idle reads as the neutral "charging" grey; the badge takes a stage colour once that stage is reached.
         accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else STAGE_COLORS[AttackStage.CHARGING]
-        self._key_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent)
+        self._hand_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent, left=False)
         self._text(self.label("武器", "Weapon"), x + 63, rect.y + 13, 26, bold=True)
         if not weapon.armed and weapon.phase is WeaponPhase.IDLE:
             text = self.label("放開以備妥", "Release to arm") if keyboard else self.label("放鬆以備妥", "Relax to arm")
@@ -685,13 +704,13 @@ class GameView:
             active = brain is snapshot.brain
             pygame.draw.rect(self.screen, (38, 84, 68) if active else (23, 49, 48),
                              (x, 601, 126, 33), border_radius=8)
-            text = f"{key}  {label}" if inputs.brain.keyboard else label
+            text = f"{key}  {label}" if inputs.brain.keyboard and self.key_hints else label
             self._text(text, x + 63, 608, 16, TEAL if active else MUTED, bold=active, center=True)
         mode_guide = self.label("快／中／慢", "Fast / medium / slow")
         if not inputs.brain.keyboard:
             speeds = self.label("  ·  快／中／慢", "  ·  Fast / medium / slow")
             room = BRAIN_GUIDE_WIDTH - self._font(14).size(speeds)[0]
-            mode_guide = self._fit(inputs.brain.name, 14, room) + speeds
+            mode_guide = self._fit(inputs.brain.label(self.key_hints), 14, room) + speeds
         if snapshot.slow_remaining:
             mode_guide = self.label(f"附身減速剩餘 {snapshot.slow_remaining:.1f} 秒",
                                     f"Possessed for {snapshot.slow_remaining:.1f} s")
@@ -712,27 +731,41 @@ class GameView:
 
         phase = snapshot.phase
         calibrate = self.label("   ·   C 重新校正", "   ·   C recalibrate") if can_calibrate else ""
+        keys = self.key_hints
         if help_open:
             title = self.label("操作說明", "Controls")
             lines = [
-                self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed."),
+                self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed.")
+                if keys else
+                self.label("腦波狀態 Relax／Focus／Stroop 控制礦車速度", "The brain state (Relax / Focus / Stroop) sets the cart speed."),
                 *self._force_help(inputs),
                 self.label("施放武器與被鬼附身都會暫時減速", "Casting and ghost contact temporarily slow the cart."),
             ]
             prompt = self.label("H  關閉說明", "H  Close help")
         elif phase is GamePhase.WAITING:
             title = self.label("森林礦車逃脫", "Forest Rail Escape")
-            lines = [
-                self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."),
-                self.label("右手 J：按越久，扇形 → 圓形；越用力，範圍越大。", "Right hand J: hold longer for cone → circle; push harder for more range."),
-                self.label("左手 F：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand F: a shield in Relax, a boost in Focus / Stroop."),
-                self.label(f"1 / 2 / 3 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 / 3 choose cart speed   ·   H opens help{calibrate}"),
-            ]
+            if keys:
+                lines = [
+                    self.label("右手 J：按越久，扇形 → 圓形；越用力，範圍越大。", "Right hand J: hold longer for cone → circle; push harder for more range."),
+                    self.label("左手 F：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand F: a shield in Relax, a boost in Focus / Stroop."),
+                    self.label(f"1 / 2 / 3 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 / 3 choose cart speed   ·   H opens help{calibrate}"),
+                ]
+            else:
+                lines = [
+                    self.label("右手：握越久，扇形 → 圓形；越用力，範圍越大。", "Right hand: hold longer for cone → circle; squeeze harder for more range."),
+                    self.label("左手：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand: a shield in Relax, a boost in Focus / Stroop."),
+                    self.label(f"腦波狀態決定車速   ·   H 查看說明{calibrate}", f"Your brain state sets the speed   ·   H opens help{calibrate}"),
+                ]
+            lines.insert(0, self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."))
             prompt = self.label("Space  開始", "Space  Start")
         elif phase is GamePhase.PAUSED:
             title = self.label("遊戲暫停", "Paused")
+            if inputs.force.source.keyboard and keys:
+                release = self.label("先放開 F 與 J，再按 Space 繼續。", "Release F and J, then press Space to resume.")
+            else:
+                release = self.label("先放鬆雙手，再按 Space 繼續。", "Relax both hands, then press Space to resume.")
             lines = [
-                self.label("先放開 F 與 J，再按 Space 繼續。", "Release F and J, then press Space to resume."),
+                release,
                 self.label(f"H 查看操作說明   ·   R 重新開始{calibrate}", f"H for controls   ·   R to restart{calibrate}"),
             ]
             if pause_reason == "focus":
@@ -741,8 +774,6 @@ class GameView:
                 lines.insert(0, self.label("畫面更新中斷，遊戲已暫停。", "The game paused after a frame stall."))
             if pause_reason == "signal":
                 lines.insert(0, self.label("訊號中斷，遊戲已暫停。", "The game paused after the signal was lost."))
-            if not inputs.force.source.keyboard:
-                lines[-2] = self.label("先放鬆雙手，再按 Space 繼續。", "Relax both hands, then press Space to resume.")
             prompt = self.label("Space  繼續", "Space  Resume")
         else:
             title = self.label("逃出森林", "You escaped") if phase is GamePhase.WON else self.label("被追上了", "The chaser caught you")
@@ -765,7 +796,7 @@ class GameView:
         self._text(prompt, 640, 391, 19, INK if ready else TEXT, bold=True, center=True)
 
     def _force_help(self, inputs: InputStatus) -> list[str]:
-        if inputs.force.source.keyboard:
+        if inputs.force.source.keyboard and self.key_hints:
             return [
                 self.label("J   右手武器：按住越久，扇形 → 圓形；放開攻擊", "J   Right-hand weapon: hold for cone → circle, release to strike."),
                 self.label("F   左手：Relax 為護盾，Focus／Stroop 為加速", "F   Left hand: shield in Relax, boost in Focus / Stroop."),
@@ -781,7 +812,7 @@ class GameView:
         if not inputs.connected:
             return self.label("等待訊號恢復", "Waiting for signal")
         if inputs.release_required:
-            if inputs.force.source.keyboard:
+            if inputs.force.source.keyboard and self.key_hints:
                 return self.label("先放開 F 與 J", "Release F and J")
             return self.label("先放鬆雙手", "Relax both hands")
         return self.label("切回遊戲視窗", "Return to the game window")

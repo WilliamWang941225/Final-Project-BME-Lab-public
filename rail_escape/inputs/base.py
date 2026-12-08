@@ -37,6 +37,10 @@ class SourceStatus:
     name: str                # shown in the HUD, e.g. "Keyboard" or "EMG COM5"
     keyboard: bool           # True when values come from mock keys
     connected: bool = True   # False after a hardware timeout or disconnect
+    hint: str = ""           # key hint appended to the name only in keyboard-assist mode, e.g. " · 3=Stroop"
+
+    def label(self, key_hints: bool) -> str:
+        return self.name + self.hint if key_hints else self.name
 
 
 @dataclass(frozen=True, slots=True)
