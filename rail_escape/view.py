@@ -658,7 +658,8 @@ class GameView:
         x = rect.x
         self._panel(rect)
         cooling = weapon.phase is WeaponPhase.COOLDOWN
-        accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else AMBER
+        # Idle reads as the neutral "charging" grey; the badge takes a stage colour once that stage is reached.
+        accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else STAGE_COLORS[AttackStage.CHARGING]
         self._key_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent)
         self._text(self.label("武器", "Weapon"), x + 63, rect.y + 13, 26, bold=True)
         if not weapon.armed and weapon.phase is WeaponPhase.IDLE:
