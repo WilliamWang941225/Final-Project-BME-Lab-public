@@ -6,13 +6,15 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from random import Random
 from types import SimpleNamespace
 
 import pytest
 
 from rail_escape.calibration import (
-    PREPARE_SECONDS, SPACE_START, STROOP_PERIOD, CalibrationFlow, EEGCalibrationTask, EMGCalibrationTask,
+    CUE_RELAX_END, PREPARE_SECONDS, SPACE_START, CalibrationFlow, EEGCalibrationTask, EMGCalibrationTask,
 )
+from rail_escape.dot_task import DIM_STEP
 from rail_escape.signal_input import eeg_game_calibration as eeg
 from rail_escape.signal_input.brain_receiver import BrainReceiver
 from rail_escape.signal_input.emg_calibration import EMG_STEPS, flex_value, rest_value, step_value, weak_contrast
@@ -195,13 +197,35 @@ def test_receiver_keeps_calibration_status_apart_from_predictions(link):
 @pytest.fixture
 def task(link):
     receiver, _ = link
-    return EEGCalibrationTask(receiver, receiver.sock.getsockname()[1])
+    return EEGCalibrationTask(receiver, receiver.sock.getsockname()[1], rng=Random(7))
 
 
 def status(link, task, now, step, state, **fields):
-    deliver(link, eeg.status_message(step, state, total=40, **fields))
+    deliver(link, eeg.status_message(step, state, total=fields.pop("total", 20), **fields))
     task.update(now)
     return task.screen(now)
+
+
+def synced(link, task, now=0.0, step=eeg.RELAX):
+    """First contact with a program at relax/waiting: the restart is answered at once. Optionally move to focus."""
+    status(link, task, now, eeg.RELAX, eeg.WAITING)
+    assert received(link) == {"cmd": "restart"}
+    if step == eeg.FOCUS:
+        status(link, task, now, eeg.FOCUS, eeg.WAITING)
+
+
+def record_focus(link, task, start, hit, *, space=True):
+    """Space (unless already sent), the focus recording with presses on the dims ``hit`` picks, then the review."""
+    if space:
+        task.confirm(start)
+        assert received(link) == {"cmd": "record", "step": "focus"}
+    status(link, task, start + 0.1, eeg.FOCUS, eeg.RECORDING)
+    dot = task._dot
+    assert dot is not None and dot.start == start + 0.1 and len(dot.onsets) == 6
+    for onset in hit(dot.onsets):
+        task.confirm(dot.start + onset + 0.3)
+    end = dot.start + 20.2
+    return status(link, task, end, eeg.FOCUS, eeg.REVIEW, done=20), end
 
 
 def test_eeg_task_waits_for_the_program_and_shows_the_command(task):
@@ -212,39 +236,91 @@ def test_eeg_task_waits_for_the_program_and_shows_the_command(task):
     assert not task.done
 
 
-def test_eeg_task_round_trip_records_relax_then_focus_and_warms_up(link, task):
-    screen = status(link, task, 0.0, eeg.RELAX, eeg.WAITING)
-    assert screen.prompt == SPACE_START and screen.visual == "fixation"
+def test_eeg_task_restarts_a_left_over_calibration_before_anything_else(link, task):
+    # An earlier game window got as far as focus; this one must start at relax.
+    screen = status(link, task, 0.0, eeg.FOCUS, eeg.WAITING)
+    assert received(link) == {"cmd": "restart"}
+    assert screen.prompt is None and "Syncing" in screen.lines[0][1]
+    task.confirm(0.1)
+    assert nothing_received(link)                            # Space waits for the sync
+    task.update(1.2)
+    assert received(link) == {"cmd": "restart"}              # resent until answered
+    screen = status(link, task, 1.3, eeg.RELAX, eeg.WAITING)
+    assert screen.prompt == SPACE_START and screen.visual == "eyes_closed" and screen.step == 1
+    task.update(3.0)
+    assert nothing_received(link)
+
+
+def test_eeg_task_round_trip_eyes_closed_relax_then_the_dot_and_warm_up(link, task):
+    synced(link, task)
     task.confirm(0.1)
     assert received(link) == {"cmd": "record", "step": "relax"}
     task.update(0.6)
     assert task.screen(0.6).prompt is None and nothing_received(link)   # "Starting…", not resent yet
     task.update(1.2)
     assert received(link) == {"cmd": "record", "step": "relax"}         # resent after 1 s
-    screen = status(link, task, 1.3, eeg.RELAX, eeg.RECORDING, done=10)
-    assert screen.progress == pytest.approx(0.25) and screen.visual == "fixation"
+    screen = status(link, task, 1.3, eeg.RELAX, eeg.RECORDING, done=5)
+    assert screen.progress == pytest.approx(0.25) and screen.visual == "eyes_closed"
     task.update(3.0)
-    assert nothing_received(link)                                       # answered: no more resends
+    assert nothing_received(link) and task.pop_cues() == []
 
-    screen = status(link, task, 4.0, eeg.FOCUS, eeg.WAITING)
-    assert screen.visual == "stroop" and screen.stimulus == int(4.0 / STROOP_PERIOD)
-    task.confirm(4.1)
+    screen = status(link, task, 21.5, eeg.FOCUS, eeg.WAITING)
+    assert task.pop_cues() == [CUE_RELAX_END]                           # the beep: open your eyes
+    assert task.pop_cues() == []
+    assert screen.visual == "dot" and screen.prompt == SPACE_START and screen.step == 2
+    task.confirm(22.0)
     assert received(link) == {"cmd": "record", "step": "focus"}
-    status(link, task, 5.0, eeg.FOCUS, eeg.RECORDING, done=39)
-    assert task.screen(5.0).progress == pytest.approx(39 / 40)
-    status(link, task, 6.0, eeg.FOCUS, eeg.FITTING)
-    status(link, task, 7.0, eeg.FOCUS, eeg.DONE)
+    status(link, task, 22.1, eeg.FOCUS, eeg.RECORDING, done=0)
+    dot = task._dot
+    assert task.screen(22.1).brightness == 1.0
+    for onset in dot.onsets[1:]:                                        # miss the first dim: 5 / 6
+        task.confirm(22.1 + onset + 0.3)
+    screen = status(link, task, 42.0, eeg.FOCUS, eeg.RECORDING, done=19.9)
+    assert screen.brightness == pytest.approx(1 - 6 * DIM_STEP)
+    screen = status(link, task, 42.3, eeg.FOCUS, eeg.REVIEW, done=20)
+    assert received(link) == {"cmd": "fit"}                             # 5 / 6 >= 80%
+    assert "83%" in screen.lines[0][0] and "5/6" in screen.lines[0][1]
+    status(link, task, 42.5, eeg.FOCUS, eeg.FITTING)
+    status(link, task, 43.0, eeg.FOCUS, eeg.DONE)
     assert not task.done                                     # warm-up: wait for the new model
     deliver(link, {**PREDICTION, "valid": False})
-    task.update(8.0)
+    task.update(44.0)
     assert not task.done
     deliver(link, PREDICTION)
-    task.update(9.0)
+    task.update(45.0)
     assert task.done
 
 
+def test_eeg_task_low_hit_rate_records_only_focus_again(link, task):
+    synced(link, task, step=eeg.FOCUS)
+    screen, end = record_focus(link, task, 1.0, lambda onsets: onsets[:4])          # 4 / 6
+    assert nothing_received(link)                                                    # no fit
+    assert screen.warning and screen.prompt == ("Space  重測專注", "Space  Retest focus")
+    assert "67%" in screen.lines[0][0]
+    task.confirm(end + 0.1)
+    assert received(link) == {"cmd": "record", "step": "focus"}
+    screen = status(link, task, end + 0.2, eeg.FOCUS, eeg.REVIEW)                   # the old review: not scored again
+    assert screen.message == ("開始中…", "Starting…") and task._result is None
+    task.confirm(end + 0.25)
+    assert nothing_received(link)                                                    # Space does not send it twice
+    screen, _ = record_focus(link, task, end + 0.3, lambda onsets: onsets, space=False)
+    assert received(link) == {"cmd": "fit"}
+
+
+def test_eeg_task_false_presses_can_fail_the_focus_step(link, task):
+    synced(link, task, step=eeg.FOCUS)
+
+    def mash(onsets):                                        # every dim answered, plus two presses on nothing
+        task.confirm(task._dot.start + 0.2)
+        task.confirm(task._dot.start + 0.4)
+        return onsets
+
+    screen, _ = record_focus(link, task, 1.0, mash)
+    assert screen.warning and "75%" in screen.lines[0][0] and nothing_received(link)
+
+
 def test_eeg_task_skip_uses_the_general_model(link, task):
-    status(link, task, 0.0, eeg.RELAX, eeg.WAITING)
+    synced(link, task)
     task.skip(0.1)
     assert received(link) == {"cmd": "skip"}
     status(link, task, 0.2, eeg.RELAX, eeg.DONE, message="skipped")
@@ -254,43 +330,65 @@ def test_eeg_task_skip_uses_the_general_model(link, task):
 
 
 def test_eeg_task_failed_fit_restarts_and_offers_space_again(link, task):
-    screen = status(link, task, 0.0, eeg.RELAX, eeg.FAILED, message="too few windows")
+    synced(link, task)
+    screen = status(link, task, 0.5, eeg.RELAX, eeg.FAILED, message="too few windows")
     assert screen.warning and screen.message == ("too few windows", "too few windows")
-    task.confirm(0.1)
+    task.confirm(0.6)
     assert received(link) == {"cmd": "restart"}
-    screen = status(link, task, 0.5, eeg.RELAX, eeg.WAITING)
+    screen = status(link, task, 0.7, eeg.RELAX, eeg.WAITING)
     assert screen.prompt == SPACE_START                      # the restart was answered
     task.update(2.0)
     assert nothing_received(link)
 
 
 def test_eeg_task_redo_from_focus_restarts_at_relax(link, task):
-    status(link, task, 0.0, eeg.FOCUS, eeg.WAITING)
+    synced(link, task, step=eeg.FOCUS)
     task.redo(0.1)
     assert received(link) == {"cmd": "restart"}
     screen = status(link, task, 0.5, eeg.RELAX, eeg.WAITING)
-    assert screen.prompt == SPACE_START and screen.visual == "fixation"
+    assert screen.prompt == SPACE_START and screen.visual == "eyes_closed"
 
 
 def test_eeg_task_detects_a_program_without_game_calibration(link, task):
-    for _ in range(3):
+    deliver(link, PREDICTION)
+    task.update(0.0)
+    assert received(link) == {"cmd": "restart"}              # first contact: always ask for a restart
+    assert "Syncing" in task.screen(0.0).lines[0][1]
+    for _ in range(2):
+        deliver(link, PREDICTION)
+    task.update(0.5)
+    assert "Syncing" in task.screen(0.5).lines[0][1]         # not yet: a --game-calibrate program answers first
+    deliver(link, PREDICTION)
+    task.update(0.9)
+    screen = task.screen(0.9)
+    assert any("--game-calibrate" in line[1] for line in screen.lines)
+    task.confirm(1.0)
+    assert task.done
+
+
+def test_eeg_task_counts_legacy_predictions_only_after_its_restart(link, task):
+    receiver, _ = link
+    for _ in range(5):                                       # e.g. read by the HUD during EMG calibration
         deliver(link, PREDICTION)
     task.update(0.0)
-    screen = task.screen(0.0)
-    assert any("--game-calibrate" in line[1] for line in screen.lines)
-    task.confirm(0.1)
-    assert task.done
+    assert received(link) == {"cmd": "restart"} and not task._legacy
+    status(link, task, 0.1, eeg.RELAX, eeg.WAITING)          # a --game-calibrate program in its prediction loop
+    assert task.screen(0.1).prompt == SPACE_START
 
 
 def test_eeg_task_restart_asks_the_running_program_to_recalibrate(link, task):
-    status(link, task, 0.0, eeg.FOCUS, eeg.DONE)
+    synced(link, task)
+    status(link, task, 0.5, eeg.FOCUS, eeg.DONE)
     deliver(link, PREDICTION)
-    task.update(0.1)
+    task.update(0.6)
     assert task.done
     task.restart()
     assert received(link) == {"cmd": "restart"}
-    assert not task.done and task.screen(0.2).warning        # waiting for the new status
-    screen = status(link, task, 0.3, eeg.RELAX, eeg.WAITING)
+    assert not task.done and "Syncing" in task.screen(0.7).lines[0][1]
+    task.update(1.0)
+    task.update(2.1)
+    assert received(link) == {"cmd": "restart"}              # resent until answered
+    screen = status(link, task, 2.2, eeg.RELAX, eeg.WAITING)
     assert screen.prompt == SPACE_START
 
 
@@ -311,6 +409,15 @@ def test_flow_runs_tasks_in_order_and_numbers_the_parts():
     assert flow.active and flow.screen(0.0).part == 1 and not first.done
 
 
+def test_flow_collects_sound_cues_from_tasks_that_have_them():
+    class Beeping(EMGCalibrationTask):
+        def pop_cues(self):
+            return ["end"]
+
+    flow = CalibrationFlow([EMGCalibrationTask(emg_reader()), Beeping(emg_reader())])
+    assert flow.pop_cues() == ["end"]
+
+
 # ---- EEG program side ------------------------------------------------------------------
 
 try:
@@ -323,10 +430,12 @@ needs_numpy = pytest.mark.skipif(np is None, reason="numpy is not installed")
 class ScriptedGame:
     """A fake UDP socket for run_game_calibration that answers status packets like the game does."""
 
-    def __init__(self, *, skip=False):
+    def __init__(self, *, skip=False, retests=0):
         self.inbox, self.sent = [], []
         self.asked = set()
         self.skip = skip
+        self.retests = retests          # focus reviews to fail (low hit rate) before answering "fit"
+        self.reviewing = False
 
     def recvfrom(self, size):
         if not self.inbox:
@@ -346,6 +455,13 @@ class ScriptedGame:
             self.asked.add(step)
             self.inbox.append(b"not json")                      # ignored
             self.inbox.append(eeg.encode(eeg.command(eeg.CMD_RECORD, step)))
+        elif state == eeg.REVIEW and not self.reviewing:        # answer each review once
+            if self.retests:
+                self.retests -= 1
+                self.inbox.append(eeg.encode(eeg.command(eeg.CMD_RECORD, eeg.FOCUS)))
+            else:
+                self.inbox.append(eeg.encode(eeg.command(eeg.CMD_FIT)))
+        self.reviewing = state == eeg.REVIEW
 
     def states(self):
         return [(msg["step"], msg["status"]) for msg in self.sent]
@@ -377,6 +493,7 @@ class FakeEngine:
         self.calls = []
         self.fail = fail_first
         self.resets = 0
+        self.personal = "model from an earlier calibration"
 
     def calibrate(self, relax, focus):
         self.calls.append((relax, focus))
@@ -405,6 +522,8 @@ def test_game_calibration_records_both_steps_on_command_and_fits():
     assert np.all(np.diff(relax) == 1) and np.all(np.diff(focus) == 1)
     states = game.states()
     assert (eeg.RELAX, eeg.RECORDING) in states and (eeg.FOCUS, eeg.FITTING) in states
+    review = states.index((eeg.FOCUS, eeg.REVIEW))           # the focus recording waits for the game's verdict
+    assert review < states.index((eeg.FOCUS, eeg.FITTING))
     assert states[-1] == (eeg.FOCUS, eeg.DONE)
     assert engine.resets == 1
     for step in eeg.STEPS:
@@ -413,11 +532,24 @@ def test_game_calibration_records_both_steps_on_command_and_fits():
 
 
 @needs_numpy
-def test_game_calibration_skip_returns_false():
+def test_game_calibration_retest_records_only_focus_again():
+    game, engine, source = ScriptedGame(retests=1), FakeEngine(), FakeSource()
+    assert run_loop(game, engine, source) is True
+    (relax, focus), = engine.calls
+    assert focus[0] > relax[-1] + 100                       # the first focus recording (100 samples) was dropped
+    states = game.states()
+    entered = [i for i, state in enumerate(states) if state == (eeg.FOCUS, eeg.REVIEW)
+               and (i == 0 or states[i - 1] != (eeg.FOCUS, eeg.REVIEW))]
+    assert len(entered) == 2
+    assert (eeg.RELAX, eeg.RECORDING) not in states[entered[0]:]   # relax was not recorded again
+
+
+@needs_numpy
+def test_game_calibration_skip_returns_false_and_drops_an_old_personal_model():
     game, engine = ScriptedGame(skip=True), FakeEngine()
     assert run_loop(game, engine) is False
     assert game.sent[-1]["status"] == eeg.DONE and game.sent[-1]["message"] == "skipped"
-    assert engine.calls == []
+    assert engine.calls == [] and engine.personal is None
 
 
 @needs_numpy
@@ -437,6 +569,7 @@ def test_game_calibration_stream_end_raises():
 
 def test_command_parser_rejects_malformed_commands():
     assert eeg.parse_command(b'{"cmd": "record", "step": "relax"}') == {"cmd": "record", "step": "relax"}
+    assert eeg.parse_command(b'{"cmd": "fit"}') == {"cmd": "fit"}
     for data in (b'{"cmd": "record"}', b'{"cmd": "record", "step": "sleep"}', b'{"cmd": "dance"}',
                  b"[1]", b"\xff", b"nope"):
         assert eeg.parse_command(data) is None

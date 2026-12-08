@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -412,6 +413,40 @@ def test_c_recalibrates_and_pauses_a_running_game(calibrating):
     assert app.pause_reason == "manual"
 
 
+def test_calibration_cues_are_played_through_the_app(app):
+    class Beeping(FakeTask):
+        def __init__(self):
+            super().__init__()
+            self.cues = ["end"]
+
+        def pop_cues(self):
+            cues, self.cues = self.cues, []
+            return cues
+
+    played = []
+    app.calibration = CalibrationFlow([Beeping()])
+    app._cue = played.append
+    pump(app)
+    pump(app)
+    assert played == ["end"]
+
+
+def test_chimes_make_click_free_16_bit_tones_and_stay_silent_when_disabled():
+    from array import array
+    from rail_escape.sound import Chimes, TONES, tone
+
+    samples = array("h")
+    samples.frombytes(tone(TONES["end"], rate=8000))
+    assert len(samples) == int(8000 * 0.16) + int(8000 * 0.30)
+    assert abs(samples[0]) < 50 and abs(samples[-1]) < 500 and max(samples) > 10000
+    stereo = array("h")
+    stereo.frombytes(tone(((440.0, 0.01),), rate=8000, channels=2))
+    assert len(stereo) == 2 * 80 and stereo[10] == stereo[11]
+    chimes = Chimes(enabled=False)
+    assert not chimes.enabled
+    chimes.play("end")                                      # no device, no error
+
+
 def test_escape_quits_during_calibration(calibrating):
     app, _ = calibrating
     pump(app, press(pygame.K_ESCAPE))
@@ -433,12 +468,82 @@ def test_view_draws_the_calibration_screen(calibrating):
         view = GameView(screen, app.game.track, seed=7)
         view.draw(app.game.snapshot(), app.input.status(), ())
         plain = pygame.image.tobytes(screen, "RGB")
-        for visual in ("", "fixation", "stroop", "emg"):
+        drawn = {}
+        for visual in ("", "eyes_closed", "dot", "emg"):
             calibration = CalibrationScreen(("校正", "Calibration"), 2, 5, (("說明", "Instructions"),), None,
-                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, 3,
+                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, 0.6,
                                             ((("左手", "Left"), 0.6),), (0.05, 0.3, 0.5, 0.7), 1, 2)
             view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration, can_calibrate=True)
+            drawn[visual] = pygame.image.tobytes(screen, "RGB")
+            assert drawn[visual] != plain
+        assert drawn["eyes_closed"] != drawn[""] and drawn["dot"] != drawn[""]
+        bright = CalibrationScreen(("校正", "Calibration"), 2, 2, (), visual="dot", brightness=1.0)
+        dim = replace(bright, brightness=0.34)
+        colours = []
+        for calibration in (bright, dim):
+            view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration)
+            colours.append(screen.get_at((640, 310)))
+        assert sum(colours[1][:3]) < sum(colours[0][:3])      # the dimmed dot is darker
+    finally:
+        pygame.font.quit()
+
+
+def test_view_draws_shield_and_boost_effects_and_their_endings(app):
+    from dataclasses import replace
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7)
+        base = replace(app.game.snapshot(), phase=GamePhase.RUNNING, elapsed=1.0)
+        view.draw(base, app.input.status(), ())
+        plain = pygame.image.tobytes(screen, "RGB")
+        cart = base.cart_pos
+        frames = (
+            (replace(base, elapsed=1.1, shield_remaining=2.0, shield_reach=1.6), (GameEvent(EventKind.SHIELD, pos=cart),)),
+            (replace(base, elapsed=1.2, shield_remaining=1.9, shield_reach=1.6), ()),
+            (replace(base, elapsed=1.3, shield_remaining=0.3, shield_reach=1.6), ()),           # flickering
+            (replace(base, elapsed=1.4), ()),                                                       # shatter
+            (replace(base, elapsed=1.5, boost_remaining=1.0, boost_strength=2.2), (GameEvent(EventKind.BOOST, pos=cart),)),
+            (replace(base, elapsed=1.6, boost_remaining=0.9, boost_strength=2.2), ()),
+            (replace(base, elapsed=1.7), ()),                                                       # cut short: fizzle
+        )
+        endings = []
+        for snapshot, events in frames:
+            view.draw(snapshot, app.input.status(), events)
             assert pygame.image.tobytes(screen, "RGB") != plain
+            endings.append([kind for kind, *_ in view._endings])
+        assert "shatter" in endings[3] and "fizzle" in endings[6]
+        view.draw(replace(base, elapsed=3.0), app.input.status(), ())                            # everything has faded
+        assert view._endings == [] and view._effects == []
+    finally:
+        pygame.font.quit()
+
+
+def test_clean_hud_is_the_default_and_keyboard_assist_adds_key_hints(app, monkeypatch):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        drawn = {}
+        for hints in (False, True):
+            texts = []
+            original = view_module.GameView._text
+            monkeypatch.setattr(view_module.GameView, "_text",
+                                lambda self, text, *a, **k: (texts.append(text), original(self, text, *a, **k)))
+            view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7, key_hints=hints)
+            for help_open in (False, True):
+                view.draw(app.game.snapshot(), app.input.status(), (), help_open=help_open, can_calibrate=True)
+            drawn[hints] = " | ".join(texts)
+            monkeypatch.setattr(view_module.GameView, "_text", original)
+        clean, assist = drawn[False], drawn[True]
+        for gameplay_key in ("J", "F", "1  Relax", "Q / E", "1 / 2 / 3"):
+            assert re.search(rf"(^|[\s|]){re.escape(gameplay_key)}([\s:：|]|$)", assist), gameplay_key
+            assert not re.search(rf"(^|[\s|]){re.escape(gameplay_key)}([\s:：|]|$)", clean), gameplay_key
+        for setting_key in ("Space", "R ", "C ", "H ", "Esc"):     # setting keys stay in both modes
+            assert setting_key in clean and setting_key in assist
     finally:
         pygame.font.quit()
 
@@ -449,7 +554,7 @@ def test_launcher_headless_renders_exactly_requested_frames_from_another_cwd():
     command = [sys.executable, "-B", str(project / "run_game.py"), "--headless"]
     try:
         result = subprocess.run(
-            [*command, "--frames", "13", "--screenshot", str(screenshot), "--seed", "19", "--demo"],
+            [*command, "--frames", "13", "--screenshot", str(screenshot), "--seed", "19", "--demo", "--keyboard-assist"],
             cwd=project.parent, capture_output=True, timeout=20,
             text=True, encoding="utf-8", env={**os.environ, "PYGAME_HIDE_SUPPORT_PROMPT": "1"},
         )

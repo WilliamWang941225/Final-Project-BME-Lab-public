@@ -405,15 +405,25 @@ def test_brain_state_picks_the_left_hand_ability(brain, kind):
     target = game.config.speed_for(brain) * definition.charge_speed_multiplier
     assert game.snapshot().target_speed == pytest.approx(target)
     sample(game, 0.85, brain=brain)
-    game.step(0)
+    events = game.step(0)
+    shield = kind is UtilityWeapon.SHIELD
+    assert [event.kind for event in events] == [EventKind.SHIELD if shield else EventKind.BOOST]
+    assert events[0].pos == game.snapshot().cart_pos
     duration = definition.max_duration * 0.8 / definition.charge_time
+    strength = definition.max_strength * 0.8 / definition.charge_time
     state = game.snapshot()
-    remaining = state.shield_remaining if kind is UtilityWeapon.SHIELD else state.boost_remaining
-    other = state.boost_remaining if kind is UtilityWeapon.SHIELD else state.shield_remaining
+    remaining = state.shield_remaining if shield else state.boost_remaining
+    other = state.boost_remaining if shield else state.shield_remaining
     assert remaining == pytest.approx(duration)
     assert other == 0
     assert state.left.kind is kind and state.left.active_remaining == pytest.approx(duration)
     assert state.stats.shots == 0
+    if shield:
+        assert (state.shield_reach, state.boost_strength) == (pytest.approx(game.config.cart_radius + strength), 0)
+    else:
+        assert (state.shield_reach, state.boost_strength) == (0, pytest.approx(strength))
+    game.step(duration + 0.01)                       # both fields fall back to 0 when the effect ends
+    assert (game.snapshot().shield_reach, game.snapshot().boost_strength) == (0, 0)
 
 
 def test_left_hand_ability_is_locked_when_the_charge_starts():
