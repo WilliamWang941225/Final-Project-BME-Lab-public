@@ -549,11 +549,175 @@ def test_clean_hud_is_the_default_and_keyboard_assist_adds_key_hints(app, monkey
             drawn[hints] = " | ".join(texts)
             monkeypatch.setattr(view_module.GameView, "_text", original)
         clean, assist = drawn[False], drawn[True]
-        for gameplay_key in ("J", "F", "1  Relax", "Q / E", "1 / 2 / 3"):
+        for gameplay_key in ("J", "F", "1  Relax", "Q / E", "1 / 2"):
             assert re.search(rf"(^|[\s|]){re.escape(gameplay_key)}([\s:：|]|$)", assist), gameplay_key
             assert not re.search(rf"(^|[\s|]){re.escape(gameplay_key)}([\s:：|]|$)", clean), gameplay_key
+        assert "Stroop" not in clean and "Stroop" not in assist      # EEG never reports it: the HUD does not offer it
         for setting_key in ("Space", "R ", "C ", "H ", "Esc"):     # setting keys stay in both modes
             assert setting_key in clean and setting_key in assist
+    finally:
+        pygame.font.quit()
+
+
+def chaser_behind(snapshot, distance=40.0):
+    """The snapshot with the Chaser ``distance`` units behind the cart, far off screen."""
+    (cx, cy), (mx, my) = snapshot.cart_pos, snapshot.monster_pos
+    norm = ((mx - cx) ** 2 + (my - cy) ** 2) ** 0.5
+    return replace(snapshot, monster_pos=(cx + (mx - cx) / norm * distance, cy + (my - cy) / norm * distance))
+
+
+def spy_texts(monkeypatch, view_module):
+    texts = []
+    original = view_module.GameView._text
+    monkeypatch.setattr(view_module.GameView, "_text",
+                        lambda self, text, *a, **k: (texts.append(text), original(self, text, *a, **k)))
+    return texts
+
+
+@pytest.mark.parametrize("hints", (False, True))
+def test_hud_covers_at_most_40_percent_of_the_screen_during_play(app, monkeypatch, hints):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        pump(app, *tap(pygame.K_SPACE))
+        state = replace(chaser_behind(app.game.snapshot()), slow_remaining=1.5, brain=BrainState.STROOP)
+        assert state.phase is GamePhase.RUNNING
+        # Leave the world unpainted: whatever is drawn now is the HUD (top bar, brain row, cards, legend, marker).
+        for name in ("_terrain", "_draw_cliff", "_draw_track", "_world_effects", "_draw_actors",
+                     "_draw_fog", "_ability_air", "_world_callouts"):
+            monkeypatch.setattr(view_module.GameView, name, lambda self, *a, **k: None)
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7, key_hints=hints)
+        sentinel = (255, 0, 255)
+        screen.fill(sentinel)
+        view.draw(state, app.input.status(), (), can_calibrate=True)
+        untouched = pygame.mask.from_threshold(screen, sentinel, (1, 1, 1, 255)).count()
+        covered = 1 - untouched / (WINDOW_SIZE[0] * WINDOW_SIZE[1])
+        assert 0.2 < covered <= 0.40, covered
+    finally:
+        pygame.font.quit()
+
+
+def test_top_bar_shows_only_the_game_name_and_route_progress(app, monkeypatch):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        pump(app, *tap(pygame.K_SPACE))
+        hold(app, 30)
+        state = app.game.snapshot()
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7)
+        texts = spy_texts(monkeypatch, view_module)
+        view._header(state)
+        assert texts == [view.label("森林礦車逃脫", "Forest Rail Escape"), f"{state.progress:.0%}"]
+    finally:
+        pygame.font.quit()
+
+
+def spy_sized_texts(monkeypatch, view_module):
+    drawn = []
+    original = view_module.GameView._text
+    monkeypatch.setattr(view_module.GameView, "_text",
+                        lambda self, text, x, y, size, *a, **k: (drawn.append((text, size)),
+                                                                 original(self, text, x, y, size, *a, **k)))
+    return drawn
+
+
+def test_brain_bar_lists_relax_and_focus_tags_stroop_and_possession_at_card_text_size(app, monkeypatch):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, LEFT_CARD, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7)
+        drawn = spy_sized_texts(monkeypatch, view_module)
+        view._ability_card(LEFT_CARD, app.game.snapshot().left, keyboard=True)
+        card_size = next(size for text, size in drawn if text == view.label("加速", "Boost"))
+        state = app.game.snapshot()
+        for changes in ({"brain": BrainState.RELAX}, {"brain": BrainState.FOCUS}, {"brain": BrainState.STROOP},
+                        {"slow_remaining": 1.25}):
+            drawn.clear()
+            view._brain_row(replace(state, **changes), app.input.status())
+            texts = [text for text, _ in drawn]
+            assert "Relax" in texts and "Focus" in texts
+            assert texts.count("Stroop") == (changes.get("brain") is BrainState.STROOP)
+            possessed = [text for text in texts if text.startswith(view.label("附身", "Possessed"))]
+            assert possessed == ([view.label("附身 1.2s", "Possessed 1.2s")] if "slow_remaining" in changes else [])
+            assert {size for _, size in drawn} == {card_size}       # thinner bar, same text size as the boost card
+
+        drawn.clear()
+        pump(app, *tap(pygame.K_SPACE))
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        assert not any("u/s" in text for text, _ in drawn)           # the cart's speed is not shown
+    finally:
+        pygame.font.quit()
+
+
+def test_bottom_hud_stacks_brain_bar_over_boost_beside_the_weapon_card():
+    from rail_escape.view import BRAIN_ROW, LEFT_CARD, RIGHT_CARD
+
+    assert BRAIN_ROW.height < LEFT_CARD.height                     # the state bar is the thinner one
+    assert (BRAIN_ROW.x, BRAIN_ROW.width) == (LEFT_CARD.x, LEFT_CARD.width)
+    assert BRAIN_ROW.bottom < LEFT_CARD.top
+    assert (RIGHT_CARD.top, RIGHT_CARD.bottom) == (BRAIN_ROW.top, LEFT_CARD.bottom)
+    assert RIGHT_CARD.width == LEFT_CARD.width and RIGHT_CARD.left > LEFT_CARD.right
+
+
+@pytest.mark.parametrize("hints", (False, True))
+def test_brain_bar_items_fit_even_with_both_tags(app, hints):
+    from rail_escape.view import BRAIN_ROW, GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7, key_hints=hints)
+        state = app.game.snapshot()
+        for changes in ({}, {"brain": BrainState.STROOP}, {"slow_remaining": 9.9},
+                        {"brain": BrainState.STROOP, "slow_remaining": 9.9}):
+            items = view._brain_layout(replace(state, **changes), app.input.status())
+            assert sum(style.startswith("chip") for *_, style in items) == 2      # Relax and Focus, always
+            for text, rect, _ in items:
+                assert BRAIN_ROW.contains(rect), (text, rect)
+            if not changes:
+                assert items[0][2] == "title"                        # the title shows whenever there is room
+    finally:
+        pygame.font.quit()
+
+
+def test_off_screen_chaser_gets_an_edge_marker_with_the_chase_gap(app, monkeypatch):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, MARKER_AREA, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        pump(app, *tap(pygame.K_SPACE))
+        markers = []
+        original = view_module.edge_marker
+        monkeypatch.setattr(view_module, "edge_marker", lambda *a: markers.append(original(*a)) or markers[-1])
+        screen = pygame.Surface(WINDOW_SIZE)
+        view = GameView(screen, app.game.track, seed=7)
+
+        near = app.game.snapshot()                               # the Chaser starts in view: no marker
+        view.draw(near, app.input.status(), ())
+        assert not markers or markers[-1] is None
+        texts = spy_texts(monkeypatch, view_module)
+
+        far = chaser_behind(near)
+        view.draw(far, app.input.status(), ())
+        x, y, angle = markers[-1]
+        assert MARKER_AREA.collidepoint(x, y)
+        assert f"{far.chase_gap:.1f} u" in texts
+        region = pygame.Rect(round(x) - 30, round(y) - 30, 60, 60)
+        marked = pygame.image.tobytes(screen.subsurface(region), "RGB")
+
+        markers.clear()
+        view._chaser_marker(replace(far, phase=GamePhase.WAITING))          # only during play
+        assert markers == []
+        monkeypatch.setattr(view_module.GameView, "_chaser_marker", lambda self, snapshot: None)
+        view.draw(far, app.input.status(), ())
+        assert pygame.image.tobytes(screen.subsurface(region), "RGB") != marked
     finally:
         pygame.font.quit()
 

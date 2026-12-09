@@ -128,9 +128,11 @@ class StroopOverrideBrain:
         return BrainState.STROOP if self.stroop else state
 
     def status(self) -> SourceStatus:
+        # The HUD does not advertise Stroop (EEG never reports it); while key 3 forces it,
+        # the name says so and keyboard-assist mode shows the way back.
         inner = self.inner.status()
         name = f"{inner.name} · Stroop" if self.stroop else inner.name
-        hint = " (1/2=EEG)" if self.stroop else " · 3=Stroop"
+        hint = " (1/2=EEG)" if self.stroop else ""
         return SourceStatus(name, keyboard=False, connected=inner.connected, hint=hint)
 
     def suspend(self):

@@ -57,21 +57,26 @@ ZONE_PALETTES = (
     ((14, 3, -10), (232, 225, 206)),     # muted amber near the exit
 )
 ZONE_BLEND_DISTANCE = 10.0
-HEADER_MODE_WIDTH = 280   # input-source line under the title; the progress label starts at x=333
-BRAIN_GUIDE_WIDTH = 400   # caption under the brain-state buttons, inside the right panel
+HEADER = pygame.Rect(22, 14, 520, 40)        # slim top bar: the game's name and the route progress only
+HUD_TEXT = 26                                 # the hand cards' names; the brain-state bar uses the same size
+MARKER_INSET = 34                             # the off-screen Chaser marker's distance from the screen edge
+MARKER_AREA = pygame.Rect(0, HEADER.bottom, WORLD.width, WORLD.bottom - HEADER.bottom)   # the world below the top bar
 
 GHOST = (206, 226, 236)
 BAR_BG = (32, 61, 61)
 DIM_BAR = (110, 132, 128)
 
+# EEG never reports Stroop, so the HUD lists only these; key 3 (forced Stroop) shows a small tag instead.
 MODE_LABELS = {
     BrainState.RELAX: ("1", "Relax"),
     BrainState.FOCUS: ("2", "Focus"),
-    BrainState.STROOP: ("3", "Stroop"),
 }
 
-LEFT_CARD = pygame.Rect(22, 548, 300, 132)
-RIGHT_CARD = pygame.Rect(334, 548, 478, 132)
+# Bottom strip: the left column stacks a thin brain-state bar over the boost card;
+# the weapon card fills the right column, the same width.
+BRAIN_ROW = pygame.Rect(22, 543, 612, 50)
+LEFT_CARD = pygame.Rect(22, 601, 612, 82)
+RIGHT_CARD = pygame.Rect(646, 543, 612, 140)
 ABILITY_STYLE = {
     UtilityWeapon.SHIELD: (("護盾", "Shield"), BLUE),
     UtilityWeapon.BOOST: (("加速", "Boost"), AMBER),
@@ -115,6 +120,28 @@ def level_color(index: int, count: int):
     position = index / (count - 1) * (len(LEVEL_RAMP) - 1)
     low = min(int(position), len(LEVEL_RAMP) - 2)
     return mix(LEVEL_RAMP[low], LEVEL_RAMP[low + 1], position - low)
+
+
+def edge_marker(origin: Position, target: Position, area: pygame.Rect, inset: float):
+    """Where to point at an off-screen ``target``: ``(x, y, angle)`` or None when it is inside ``area``.
+
+    The point is where the ray from ``origin`` toward ``target`` meets ``area`` shrunk by ``inset``
+    (clamped inside it), and ``angle`` (radians, screen axes) points from there toward the target.
+    """
+    if area.collidepoint(target):
+        return None
+    box = area.inflate(-2 * inset, -2 * inset)
+    ox, oy = origin
+    dx, dy = target[0] - ox, target[1] - oy
+    scales = []
+    if dx:
+        scales.append(((box.right if dx > 0 else box.left) - ox) / dx)
+    if dy:
+        scales.append(((box.bottom if dy > 0 else box.top) - oy) / dy)
+    t = max(0.0, min(scales)) if scales else 0.0
+    x = min(max(ox + dx * t, box.left), box.right)
+    y = min(max(oy + dy * t, box.top), box.bottom)
+    return x, y, atan2(target[1] - y, target[0] - x)
 
 
 @dataclass(frozen=True, slots=True)
@@ -916,6 +943,39 @@ class GameView:
         life = {"shatter": SHATTER_LIFE, "fizzle": FIZZLE_LIFE}
         self._endings = [ending for ending in self._endings if 0.0 <= snapshot.elapsed - ending[1] < life[ending[0]]]
 
+    def _chaser_marker(self, snapshot: GameSnapshot):
+        """Point at the Chaser from the screen edge while it is off screen or hidden behind the top bar."""
+        if snapshot.phase not in (GamePhase.RUNNING, GamePhase.PAUSED):
+            return
+        x, y = self._project(snapshot.monster_pos)
+        body = (x, y - 35)
+        if WORLD.collidepoint(body) and not HEADER.collidepoint(body):
+            return
+        marker = edge_marker(self._project(snapshot.cart_pos), body, MARKER_AREA, MARKER_INSET)
+        if marker is None:
+            return
+        mx, my, angle = marker
+        cx, cy = round(mx), round(my)
+        close = snapshot.chase_gap < 4
+        pulse = 0.5 + 0.5 * sin(snapshot.elapsed * 8) if close else 0.0
+        ux, uy = cos(angle), sin(angle)
+        tip = (mx + ux * 29, my + uy * 29)
+        base = (mx + ux * 18, my + uy * 18)
+        pygame.draw.polygon(self.screen, PURPLE, [tip, (base[0] - uy * 8, base[1] + ux * 8),
+                                                  (base[0] + uy * 8, base[1] - ux * 8)])
+        pygame.draw.circle(self.screen, (20, 25, 38), (cx, cy), 17)
+        pygame.draw.circle(self.screen, mix(PURPLE, TEXT, pulse), (cx, cy), 17 + round(3 * pulse), 2)
+        pygame.draw.line(self.screen, PURPLE, (cx - 10, cy - 3), (cx - 3, cy + 1), 3)     # the Chaser's slanted eyes
+        pygame.draw.line(self.screen, PURPLE, (cx + 3, cy + 1), (cx + 10, cy - 3), 3)
+        gap = f"{snapshot.chase_gap:.1f} u"
+        width, height = self._font(14, True).size(gap)
+        plate = pygame.Rect(0, 0, width + 12, height + 2)
+        reach = 17 + 6 + abs(ux) * plate.width / 2 + abs(uy) * plate.height / 2   # clear of the disc, on the inward side
+        lx, ly = round(mx - ux * reach), round(my - uy * reach)
+        plate.center = (lx, ly)
+        pygame.draw.rect(self.screen, (20, 25, 38), plate, border_radius=6)
+        self._text(gap, lx, plate.y + 1, 14, PURPLE if close else TEXT, bold=True, center=True)
+
     def _world_callouts(self, snapshot: GameSnapshot):
         for effect in self._effects:
             event = effect.event
@@ -940,53 +1000,33 @@ class GameView:
         pygame.draw.rect(self.screen, color, rect, border_radius=radius)
         pygame.draw.rect(self.screen, BORDER, rect, width=1, border_radius=radius)
 
-    def _bar(self, rect: pygame.Rect, fill: float, accent):
-        pygame.draw.rect(self.screen, (32, 61, 61), rect, border_radius=4)
-        w = round(max(0.0, min(fill, 1.0)) * rect.width)
-        if w:
-            pygame.draw.rect(self.screen, accent, (rect.x, rect.y, w, rect.height), border_radius=4)
+    def _header(self, snapshot: GameSnapshot):
+        """The slim top bar: the game's name and the route to the exit, nothing else.
 
-    def _header(self, snapshot: GameSnapshot, inputs: InputStatus, demo: bool):
-        self._panel(pygame.Rect(22, 16, 1236, 70))
-        pygame.draw.rect(self.screen, TEAL, (22, 29, 3, 44), border_radius=1)
-        self._text(self.label("森林礦車逃脫", "Forest Rail Escape"), 40, 24, 25, bold=True)
-        mode_color = MUTED
-        if demo:
-            mode = self.label("鍵盤腳本演示", "SCRIPTED KEYBOARD DEMO")
-        elif inputs.force.source.keyboard and inputs.brain.keyboard:
-            mode = self.label("鍵盤模擬", "KEYBOARD CONTROLS")
-        else:
-            if inputs.connected:
-                state = self.label(" · 已連線", " · CONNECTED")
-            else:
-                state = self.label(" · 訊號中斷", " · SIGNAL LOST")
-                mode_color = PURPLE
-            # Long source names (ports, EEG mode hints) must not run into the progress bar;
-            # shorten the names, never the connection state.
-            room = HEADER_MODE_WIDTH - self._font(14).size(state)[0]
-            names = f"{inputs.force.source.label(self.key_hints)} · {inputs.brain.label(self.key_hints)}"
-            mode = self._fit(names, 14, room) + state
-        self._text(mode, 41, 55, 14, mode_color)
-        self._text(self.label("沿軌道前往出口", "ROUTE TO EXIT"), 333, 31, 15, MUTED)
-        self._text(f"{snapshot.progress:.0%}", 700, 26, 21, TEAL, bold=True)
-        self._bar(pygame.Rect(333, 58, 416, 9), snapshot.progress, TEAL)
-        self._text(self.label("追逐距離", "CHASE GAP"), 788, 29, 14, MUTED)
-        gap_color = PURPLE if snapshot.chase_gap < 4 else TEXT
-        self._text(f"{snapshot.chase_gap:.1f} u", 788, 46, 23, gap_color, bold=True)
-        label = self.label("附身減速", "POSSESSED") if snapshot.slow_remaining else self.label("礦車速度", "CART SPEED")
-        self._text(label, 925, 29, 14, PURPLE if snapshot.slow_remaining else MUTED)
-        self._text(f"{snapshot.speed:.1f} u/s", 925, 46, 23, bold=True)
-        self._text(self.label("迷霧", "FOG"), 1025, 29, 14, MUTED)
-        self._text(f"{snapshot.fog:.0%}", 1025, 46, 23, bold=True)
-        phases = {
-            GamePhase.WAITING: ("待開始", "WAITING"),
-            GamePhase.RUNNING: ("行駛中", "RUNNING"),
-            GamePhase.PAUSED: ("已暫停", "PAUSED"),
-            GamePhase.WON: ("已通關", "ESCAPED"),
-            GamePhase.LOST: ("被追上", "CAUGHT"),
-        }
-        pygame.draw.rect(self.screen, (28, 63, 55), (1100, 33, 138, 34), border_radius=17)
-        self._text(self.label(*phases[snapshot.phase]), 1169, 40, 16, TEAL, bold=True, center=True)
+        Phase and connection show in the overlays, the chase gap on the off-screen
+        Chaser marker and a possession slowdown in the brain row.
+        """
+        self._panel(HEADER, radius=10)
+        pygame.draw.rect(self.screen, TEAL, (HEADER.x, HEADER.y + 9, 3, HEADER.height - 18), border_radius=1)
+        title = self.label("森林礦車逃脫", "Forest Rail Escape")
+        self._text(title, HEADER.x + 16, HEADER.y + 7, 20, bold=True)
+        percent = f"{snapshot.progress:.0%}"
+        percent_font = self._font(15, True)
+        left = HEADER.x + 30 + self._font(20, True).size(title)[0]
+        right = HEADER.right - 24 - percent_font.size("100%")[0]
+        bar = pygame.Rect(left, HEADER.centery - 3, right - left, 6)
+        progress = max(0.0, min(snapshot.progress, 1.0))
+        pygame.draw.rect(self.screen, BAR_BG, bar, border_radius=3)
+        filled = round(progress * bar.width)
+        if filled:
+            pygame.draw.rect(self.screen, TEAL, (bar.x, bar.y, filled, bar.height), border_radius=3)
+        pygame.draw.line(self.screen, TEAL, (bar.right, bar.y - 9), (bar.right, bar.bottom + 3), 2)   # the exit
+        pygame.draw.polygon(self.screen, TEAL, [(bar.right, bar.y - 9), (bar.right + 9, bar.y - 6), (bar.right, bar.y - 3)])
+        cart = (bar.x + filled, bar.centery)                                                         # the cart on its way
+        pygame.draw.circle(self.screen, INK, cart, 7)
+        pygame.draw.circle(self.screen, AMBER, cart, 5)
+        width = percent_font.size(percent)[0]
+        self._text(percent, HEADER.right - 14 - width, HEADER.y + 10, 15, TEAL, bold=True)
 
     # ---- HUD: graphical hand cards ------------------------------------------------
     def _hand_badge(self, x: int, y: int, key: str, accent, *, left: bool):
@@ -1040,20 +1080,20 @@ class GameView:
             pygame.draw.line(self.screen, TEXT, (x, rect.y - 4), (x, rect.bottom + 3), 2)
 
     def _ability_card(self, rect: pygame.Rect, ability: AbilitySnapshot, keyboard: bool):
-        """Left hand: the fog-selected ability and one cycle bar."""
+        """Left hand: the fog-selected ability on the left, its cycle bar filling the rest of the card."""
         title, accent = ABILITY_STYLE[ability.kind]
-        x = rect.x
+        x, cy = rect.x, rect.centery
         self._panel(rect)
         busy = ability.phase is WeaponPhase.COOLDOWN and not ability.active_remaining
-        self._hand_badge(x + 15, rect.y + 14, "F", mix(accent, PANEL, 0.55) if busy else accent, left=True)
+        self._hand_badge(x + 15, cy - 16, "F", mix(accent, PANEL, 0.55) if busy else accent, left=True)
         icon = self._shield_icon if ability.kind is UtilityWeapon.SHIELD else self._boost_icon
-        icon(x + 76, rect.y + 30, accent)
+        icon(x + 76, cy, accent)
         name = self.label(*title)
-        self._text(name, x + 100, rect.y + 13, 26, bold=True)
+        self._text(name, x + 100, cy - 17, HUD_TEXT, bold=True)
         if ability.locked:
-            self._lock_icon(x + 108 + self._font(26, True).size(name)[0], rect.y + 21, accent)
+            self._lock_icon(x + 108 + self._font(HUD_TEXT, True).size(name)[0], cy - 9, accent)
 
-        bar = pygame.Rect(x + 16, rect.y + 66, rect.width - 32, 16)
+        bar = pygame.Rect(x + 236, cy - 8, rect.right - 20 - (x + 236), 16)
         if ability.phase is WeaponPhase.CHARGING:
             self._cycle_bar(bar, ability.charge, accent, tick=ability.min_charge)
         elif ability.active_remaining > 0 and ability.active_total > 0:
@@ -1064,7 +1104,7 @@ class GameView:
             self._cycle_bar(bar, 0.0, accent, tick=ability.min_charge)
         if not ability.armed and ability.phase is WeaponPhase.IDLE:
             text = self.label("放開以備妥", "Release to arm") if keyboard else self.label("放鬆以備妥", "Relax to arm")
-            self._text(text, x + 16, rect.y + 96, 14, MUTED)
+            self._text(text, bar.x, bar.bottom + 7, 14, MUTED)
 
     def _timeline(self, rect: pygame.Rect, weapon: WeaponSnapshot, elapsed: float):
         """Hold time 0..T3 split at T1 / T2; the unfilled part of a segment is the time to the next stage."""
@@ -1153,52 +1193,87 @@ class GameView:
         self.screen.blit(layer, (center[0] - c[0], center[1] - c[1]))
 
     def _weapon_card(self, rect: pygame.Rect, weapon: WeaponSnapshot, live: float, keyboard: bool, elapsed: float):
-        """Right hand: stage timeline, strength levels and a mini-radar; no status text."""
+        """Right hand, the full column height: title, stage timeline, strength levels and a mini-radar."""
         x = rect.x
         self._panel(rect)
         cooling = weapon.phase is WeaponPhase.COOLDOWN
         # Idle reads as the neutral "charging" grey; the badge takes a stage colour once that stage is reached.
         accent = STAGE_COLORS[weapon.stage] if weapon.phase is WeaponPhase.CHARGING else STAGE_COLORS[AttackStage.CHARGING]
         self._hand_badge(x + 15, rect.y + 14, "J", mix(accent, PANEL, 0.55) if cooling else accent, left=False)
-        self._text(self.label("武器", "Weapon"), x + 63, rect.y + 13, 26, bold=True)
+        title = self.label("武器", "Weapon")
+        self._text(title, x + 63, rect.y + 13, HUD_TEXT, bold=True)
         if not weapon.armed and weapon.phase is WeaponPhase.IDLE:
             text = self.label("放開以備妥", "Release to arm") if keyboard else self.label("放鬆以備妥", "Relax to arm")
-            self._text(text, x + 150, rect.y + 22, 14, MUTED)
-        track = pygame.Rect(x + 18, rect.y + 56, rect.width - 150, 14)
+            self._text(text, x + 79 + self._font(HUD_TEXT, True).size(title)[0], rect.y + 22, 14, MUTED)
+        track = pygame.Rect(x + 18, rect.y + 60, rect.width - 150, 14)
         self._timeline(track, weapon, elapsed)
-        self._strength_bar(pygame.Rect(track.x, rect.y + 108, track.width, 11), weapon, live, elapsed)
+        self._strength_bar(pygame.Rect(track.x, rect.y + 112, track.width, 11), weapon, live, elapsed)
         self._radar((rect.right - 62, rect.centery + 2), 52, weapon)
 
+    def _brain_layout(self, snapshot: GameSnapshot, inputs: InputStatus) -> list[tuple[str, pygame.Rect, str]]:
+        """Place the brain-state bar's items: ``(text, rect, style)``, left to right, all at ``HUD_TEXT``.
+
+        Styles: ``title``, ``chip`` / ``chip_on`` (Relax, Focus), ``stroop`` (forced with key 3; EEG
+        never reports it) and ``possessed`` (the possession slowdown's countdown). When everything
+        cannot fit, the title goes first: the chips explain themselves.
+        """
+        row, pad, gap = BRAIN_ROW, 14, 8
+        font = self._font(HUD_TEXT, True)
+        hints = inputs.brain.keyboard and self.key_hints
+        chips = [(brain, f"{key}  {label}" if hints else label) for brain, (key, label) in MODE_LABELS.items()]
+        chip_width = max(font.size(text)[0] for _, text in chips) + 24
+        tags = []
+        if snapshot.brain is BrainState.STROOP:
+            tags.append(("Stroop", "stroop"))
+        if snapshot.slow_remaining > 0:
+            seconds = f"{snapshot.slow_remaining:.1f}s"
+            tags.append((self.label(f"附身 {seconds}", f"Possessed {seconds}"), "possessed"))
+        tags = [(text, style, font.size(text)[0] + 20) for text, style in tags]
+        title = self.label("腦波狀態", "Brain state")
+        title_width = font.size(title)[0]
+        body = len(chips) * (chip_width + gap) + sum(width + gap for *_, width in tags) - gap
+        items = []
+        x = row.x + pad
+        if pad + title_width + 16 + body + pad <= row.width:
+            items.append((title, pygame.Rect(x, row.y, title_width, row.height), "title"))
+            x += title_width + 16
+        top, height = row.y + 5, row.height - 10
+        for brain, text in chips:
+            items.append((text, pygame.Rect(x, top, chip_width, height), "chip_on" if brain is snapshot.brain else "chip"))
+            x += chip_width + gap
+        for text, style, width in tags:
+            items.append((text, pygame.Rect(x, top, width, height), style))
+            x += width + gap
+        return items
+
+    def _brain_row(self, snapshot: GameSnapshot, inputs: InputStatus):
+        """Thin brain-state bar: Relax / Focus chips, plus Stroop and possession tags; text as big as the cards'."""
+        self._panel(BRAIN_ROW, radius=10)
+        line = self._font(HUD_TEXT, True).get_height()
+        for text, rect, style in self._brain_layout(snapshot, inputs):
+            top = rect.centery - line // 2
+            if style == "title":
+                self._text(text, rect.x, top, HUD_TEXT, bold=True)
+            elif style in ("stroop", "possessed"):
+                pygame.draw.rect(self.screen, mix(PURPLE, PANEL, 0.7), rect, border_radius=8)
+                self._text(text, rect.centerx, top, HUD_TEXT, PURPLE, bold=True, center=True)
+            else:
+                active = style == "chip_on"
+                pygame.draw.rect(self.screen, (38, 84, 68) if active else (23, 49, 48), rect, border_radius=8)
+                self._text(text, rect.centerx, top, HUD_TEXT, TEAL if active else MUTED, bold=active, center=True)
+
     def _hud(self, snapshot: GameSnapshot, inputs: InputStatus, can_calibrate: bool = False):
+        """Bottom strip: brain-state bar over the boost card on the left, the weapon card on the right."""
         self.screen.fill((9, 24, 27), (0, WORLD.bottom, WINDOW_SIZE[0], WINDOW_SIZE[1] - WORLD.bottom))
         pygame.draw.line(self.screen, BORDER, WORLD.bottomleft, WORLD.bottomright, 2)
+        self._brain_row(snapshot, inputs)
         keyboard = inputs.force.source.keyboard
         self._ability_card(LEFT_CARD, snapshot.left, keyboard)
         self._weapon_card(RIGHT_CARD, snapshot.right, inputs.right_force, keyboard, snapshot.elapsed)
-        self._panel(pygame.Rect(824, 548, 434, 132))
-        self._text(self.label("腦波狀態", "Brain state"), 840, 561, 22, bold=True)
-        self._text(self.label(f"目標 {snapshot.target_speed:.1f} u/s", f"Target {snapshot.target_speed:.1f} u/s"),
-                   1099, 569, 16, MUTED)
-        for i, (brain, (key, label)) in enumerate(MODE_LABELS.items()):
-            x = 840 + 134 * i
-            active = brain is snapshot.brain
-            pygame.draw.rect(self.screen, (38, 84, 68) if active else (23, 49, 48),
-                             (x, 601, 126, 33), border_radius=8)
-            text = f"{key}  {label}" if inputs.brain.keyboard and self.key_hints else label
-            self._text(text, x + 63, 608, 16, TEAL if active else MUTED, bold=active, center=True)
-        mode_guide = self.label("快／中／慢", "Fast / medium / slow")
-        if not inputs.brain.keyboard:
-            speeds = self.label("  ·  快／中／慢", "  ·  Fast / medium / slow")
-            room = BRAIN_GUIDE_WIDTH - self._font(14).size(speeds)[0]
-            mode_guide = self._fit(inputs.brain.label(self.key_hints), 14, room) + speeds
-        if snapshot.slow_remaining:
-            mode_guide = self.label(f"附身減速剩餘 {snapshot.slow_remaining:.1f} 秒",
-                                    f"Possessed for {snapshot.slow_remaining:.1f} s")
-        self._text(mode_guide, 840, 648, 14, PURPLE if snapshot.slow_remaining else MUTED)
         calibrate = self.label("    ·    C  校正", "    ·    C  Calibrate") if can_calibrate else ""
         legend = self.label(f"Space  開始／暫停／繼續    ·    R  重新開始{calibrate}    ·    H  說明    ·    Esc  離開",
                             f"Space  Start / pause / resume    ·    R  Restart{calibrate}    ·    H  Help    ·    Esc  Quit")
-        self._text(legend, 640, 690, 15, MUTED, center=True)
+        self._text(legend, 640, LEFT_CARD.bottom + 8, 14, MUTED, center=True)
 
     def _overlay(self, snapshot: GameSnapshot, inputs: InputStatus, help_open: bool, pause_reason: str,
                  can_calibrate: bool = False):
@@ -1224,9 +1299,9 @@ class GameView:
         if help_open:
             title = self.label("操作說明", "Controls")
             lines = [
-                self.label("1 / 2 / 3   Relax／Focus／Stroop，控制礦車速度", "1 / 2 / 3   Relax / Focus / Stroop set the cart speed.")
+                self.label("1 / 2   Relax／Focus，控制礦車速度", "1 / 2   Relax / Focus set the cart speed.")
                 if keys else
-                self.label("腦波狀態 Relax／Focus／Stroop 控制礦車速度", "The brain state (Relax / Focus / Stroop) sets the cart speed."),
+                self.label("腦波狀態 Relax／Focus 控制礦車速度", "The brain state (Relax / Focus) sets the cart speed."),
                 *self._force_help(inputs),
                 self.label("施放武器與被鬼附身都會暫時減速", "Casting and ghost contact temporarily slow the cart."),
             ]
@@ -1236,13 +1311,13 @@ class GameView:
             if keys:
                 lines = [
                     self.label("右手 J：按越久，扇形 → 圓形；越用力，範圍越大。", "Right hand J: hold longer for cone → circle; push harder for more range."),
-                    self.label("左手 F：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand F: a shield in Relax, a boost in Focus / Stroop."),
-                    self.label(f"1 / 2 / 3 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 / 3 choose cart speed   ·   H opens help{calibrate}"),
+                    self.label("左手 F：Relax 時是護盾，Focus 時是加速。", "Left hand F: a shield in Relax, a boost in Focus."),
+                    self.label(f"1 / 2 選擇車速   ·   H 查看說明{calibrate}", f"1 / 2 choose cart speed   ·   H opens help{calibrate}"),
                 ]
             else:
                 lines = [
                     self.label("右手：握越久，扇形 → 圓形；越用力，範圍越大。", "Right hand: hold longer for cone → circle; squeeze harder for more range."),
-                    self.label("左手：Relax 時是護盾，Focus／Stroop 時是加速。", "Left hand: a shield in Relax, a boost in Focus / Stroop."),
+                    self.label("左手：Relax 時是護盾，Focus 時是加速。", "Left hand: a shield in Relax, a boost in Focus."),
                     self.label(f"腦波狀態決定車速   ·   H 查看說明{calibrate}", f"Your brain state sets the speed   ·   H opens help{calibrate}"),
                 ]
             lines.insert(0, self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."))
@@ -1384,7 +1459,7 @@ class GameView:
             pygame.draw.line(self.screen, TEXT, (x, rect.y - 4), (x, rect.bottom + 3), 1)
 
     def draw(self, snapshot: GameSnapshot, inputs: InputStatus, events: tuple[GameEvent, ...],
-             *, help_open: bool = False, pause_reason: str = "", demo: bool = False,
+             *, help_open: bool = False, pause_reason: str = "",
              calibration: CalibrationScreen | None = None, can_calibrate: bool = False):
         self.camera = snapshot.cart_pos
         self.pixels_per_unit = PIXELS_PER_UNIT + (MAX_FOG_PIXELS_PER_UNIT - PIXELS_PER_UNIT) * snapshot.fog
@@ -1411,9 +1486,10 @@ class GameView:
         self._draw_fog(snapshot, tiles, fog_color)
         self._ability_air(snapshot)
         self._world_callouts(snapshot)
+        self._chaser_marker(snapshot)
         if calibration is None:
             self._overlay(snapshot, inputs, help_open, pause_reason, can_calibrate)
-        self._header(snapshot, inputs, demo)
+        self._header(snapshot)
         self.screen.set_clip(None)
         self._hud(snapshot, inputs, can_calibrate)
         if calibration is not None:

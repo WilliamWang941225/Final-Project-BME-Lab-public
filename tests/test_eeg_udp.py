@@ -92,8 +92,8 @@ def test_key_3_forces_stroop_and_1_or_2_return_to_eeg(sources, sender):
     brain = StroopOverrideBrain(sources())
     send(sender, brain.inner, "Focus")
     assert wait_for(lambda: brain.sample(0.0), BrainState.FOCUS)
-    assert brain.status().label(True).endswith("3=Stroop")
-    assert "3=" not in brain.status().label(False)            # the clean HUD shows no key hints
+    assert brain.status().label(True) == brain.status().label(False)     # the HUD does not advertise Stroop
+    assert "Stroop" not in brain.status().label(True)
 
     assert any([brain.handle_event(e, focus_lost=False) for e in key(pygame.K_3)])
     assert brain.sample(0.0) is BrainState.STROOP

@@ -252,7 +252,7 @@ def run(*, seed: int, headless: bool, frames: int | None, screenshot: Path | Non
                 if sound is not None:
                     sound.play()
             view.draw(app.game.snapshot(), app.input.status(), effects,
-                      help_open=app.help_open, pause_reason=app.pause_reason, demo=demo,
+                      help_open=app.help_open, pause_reason=app.pause_reason,
                       calibration=app.calibration_screen(), can_calibrate=app.calibration is not None)
             pygame.display.flip()
             rendered += 1
