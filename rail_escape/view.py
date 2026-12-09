@@ -47,6 +47,7 @@ PURPLE = (217, 150, 254)
 PANEL = (15, 34, 36)
 BORDER = (49, 80, 74)
 INK = (8, 20, 25)
+BLOCKED_BUTTON = (44, 70, 64)     # overlay button that cannot act yet (also the grip bar's track)
 FLOOR = ((42, 68, 62), (40, 64, 60), (39, 63, 58), (44, 70, 63), (41, 66, 61))
 # Ground offset and fog color, ordered by the route's five sections.
 ZONE_PALETTES = (
@@ -1296,6 +1297,7 @@ class GameView:
 
         calibrate = self.label("   ·   C 重新校正", "   ·   C recalibrate") if can_calibrate else ""
         keys = self.key_hints
+        keyboard_keys = inputs.force.source.keyboard and keys
         if help_open:
             title = self.label("操作說明", "Controls")
             lines = [
@@ -1321,13 +1323,19 @@ class GameView:
                     self.label(f"腦波狀態決定車速   ·   H 查看說明{calibrate}", f"Your brain state sets the speed   ·   H opens help{calibrate}"),
                 ]
             lines.insert(0, self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."))
+            if keyboard_keys:
+                lines.append(self.label("同時按住 F 與 J 不放也能開始", "Or hold F and J together to start"))
+            else:
+                lines.append(self.label("雙手全力握緊並保持，即可開始", "Or squeeze both hands fully and hold to start"))
             prompt = self.label("Space  開始", "Space  Start")
         elif phase is GamePhase.PAUSED:
             title = self.label("遊戲暫停", "Paused")
-            if inputs.force.source.keyboard and keys:
-                release = self.label("先放開 F 與 J，再按 Space 繼續。", "Release F and J, then press Space to resume.")
+            if keyboard_keys:
+                release = self.label("放開 F 與 J 後按 Space，或同時按住 F 與 J，即可繼續。",
+                                     "Release F and J and press Space, or hold both, to resume.")
             else:
-                release = self.label("先放鬆雙手，再按 Space 繼續。", "Relax both hands, then press Space to resume.")
+                release = self.label("放鬆雙手後按 Space，或雙手全力握緊並保持，即可繼續。",
+                                     "Relax both hands and press Space, or squeeze both fully and hold, to resume.")
             lines = [
                 release,
                 self.label(f"H 查看操作說明   ·   R 重新開始{calibrate}", f"H for controls   ·   R to restart{calibrate}"),
@@ -1351,14 +1359,26 @@ class GameView:
             prompt = self.label("R  重新開始", "R  Restart")
 
         self._text(title, panel.centerx, y_at(164), round(39 * scale), bold=True, center=True)
+        pitch = 31 if len(lines) <= 4 else 28        # five lines still clear the button
         for i, line in enumerate(lines):
-            self._text(line, panel.centerx, y_at(226 + i * 31), round(18 * scale), MUTED, center=True)
+            self._text(line, panel.centerx, y_at(226 + i * pitch), round(18 * scale), MUTED, center=True)
+        button = pygame.Rect(0, y_at(381), round(294 * scale), round(44 * scale))
+        button.centerx = panel.centerx
+        radius = round(10 * scale)
+        grip = snapshot.start_grip if phase in (GamePhase.WAITING, GamePhase.PAUSED) and not help_open else 0.0
+        if grip > 0:
+            # The two-hand grip fills the button; the game starts (or resumes) when it is full.
+            pygame.draw.rect(self.screen, BLOCKED_BUTTON, button, border_radius=radius)
+            fill = round(min(grip, 1.0) * button.width)
+            if fill:
+                pygame.draw.rect(self.screen, TEAL, (button.x, button.y, fill, button.height), border_radius=radius)
+            self._text(self.label("握緊中…", "Keep squeezing…"), panel.centerx, y_at(391), round(19 * scale),
+                       INK if grip >= 0.5 else TEXT, bold=True, center=True)
+            return
         ready = inputs.neutral or help_open or phase in (GamePhase.WON, GamePhase.LOST)
         if not ready:
             prompt = self._blocked_prompt(inputs)
-        button = pygame.Rect(0, y_at(381), round(294 * scale), round(44 * scale))
-        button.centerx = panel.centerx
-        pygame.draw.rect(self.screen, TEAL if ready else (44, 70, 64), button, border_radius=round(10 * scale))
+        pygame.draw.rect(self.screen, TEAL if ready else BLOCKED_BUTTON, button, border_radius=radius)
         self._text(prompt, panel.centerx, y_at(391), round(19 * scale),
                    INK if ready else TEXT, bold=True, center=True)
 

@@ -80,7 +80,8 @@ def test_track_rejects_self_intersections():
         Track(((0, 0), (4, 4), (0, 4), (4, 0)))
 
 
-@pytest.mark.parametrize("changes", [{"force_on": 0.05}, {"cart_initial_s": -1}, {"monster_speed": -1}, {"spawn_interval": 0}, {"press_confirm": 2}])
+@pytest.mark.parametrize("changes", [{"force_on": 0.05}, {"cart_initial_s": -1}, {"monster_speed": -1}, {"spawn_interval": 0}, {"press_confirm": 2},
+                                     {"grip_start_time": 0}])
 def test_invalid_config_raises(changes):
     with pytest.raises(ValueError):
         GameConfig(**changes)
@@ -318,6 +319,92 @@ def test_waiting_pause_and_restart_require_fresh_neutral():
     sample(game, 1.0)
     assert game.start()
     assert game.snapshot().stats.shots == 0
+
+
+# ---- two-hand grip: start or resume without Space ------------------------------
+
+GRIP = GameConfig().grip_start_strength
+
+
+def waiting():
+    return GameSimulation(GameConfig(track=Track(((0, 0), (100, 0))), spawn_interval=None, press_confirm=0))
+
+
+def test_grip_strength_is_the_top_weapon_level():
+    assert GRIP == WEAPON.levels[-1].min_strength == 0.70
+
+
+def test_both_hands_held_at_the_top_level_for_the_grip_time_start_the_game():
+    game = waiting()
+    sample(game, 0)
+    hold(game, 0.05, 1.0, left=0.8, right=GRIP)
+    assert game.snapshot().start_grip == pytest.approx(0.95)
+    assert not game.grip_start()
+    assert game.snapshot().phase is GamePhase.WAITING
+    sample(game, 1.1, left=0.8, right=GRIP)
+    assert game.snapshot().start_grip == 1.0
+    assert game.grip_start()
+    assert game.snapshot().phase is GamePhase.RUNNING
+    assert game.snapshot().start_grip == 0.0
+    assert not game.grip_start()
+
+
+def test_grip_needs_both_hands_at_the_top_level():
+    game = waiting()
+    sample(game, 0)
+    hold(game, 0.05, 2.0, left=0.65, right=1)
+    assert game.snapshot().start_grip == 0.0
+    assert not game.grip_start()
+
+
+def test_dropping_a_hand_or_a_sample_gap_restarts_the_grip():
+    game = waiting()
+    sample(game, 0)
+    hold(game, 0.05, 0.8, left=0.9, right=0.9)
+    sample(game, 0.85, left=0.5, right=0.9)            # one hand slips below the top level
+    assert game.snapshot().start_grip == 0.0
+    hold(game, 0.9, 1.5, left=0.9, right=0.9)
+    assert game.snapshot().start_grip == pytest.approx(0.6)
+    sample(game, 1.5 + 0.3, left=0.9, right=0.9)       # longer than max_sample_gap
+    assert game.snapshot().start_grip == 0.0
+    assert not game.grip_start()
+
+
+def test_a_squeeze_held_through_a_pause_or_restart_does_not_count():
+    game = waiting()
+    sample(game, 0)
+    assert game.start()
+    hold(game, 0.05, 0.5, left=0.9, right=0.9)
+    assert game.pause()
+    hold(game, 0.55, 2.0, left=0.9, right=0.9)          # still squeezing from the run
+    assert game.snapshot().start_grip == 0.0
+    assert not game.grip_start()
+    sample(game, 2.05, left=0, right=0.9)               # let go, then grip again
+    hold(game, 2.1, 3.2, left=0.9, right=0.9)
+    assert game.grip_start()
+    assert game.snapshot().phase is GamePhase.RUNNING
+    game.restart()
+    hold(game, 3.25, 5.0, left=0.9, right=0.9)
+    assert game.snapshot().start_grip == 0.0
+    assert not game.grip_start()
+
+
+def test_after_a_grip_start_the_hands_arm_only_once_relaxed():
+    game = waiting()
+    sample(game, 0)
+    hold(game, 0.05, 1.1, left=0.9, right=0.9)
+    assert game.grip_start()
+    last = hold(game, 1.15, 1.15 + T2 + 0.2, left=0.9, right=0.9)
+    state = game.snapshot()
+    assert state.right.phase is WeaponPhase.IDLE and not state.right.armed
+    assert state.left.phase is WeaponPhase.IDLE and not state.left.armed
+    sample(game, last + 0.05)                           # relaxed
+    assert game.step(0) == ()
+    assert game.snapshot().stats.shots == 0
+    assert game.snapshot().right.armed and game.snapshot().left.armed
+    hold(game, last + 0.1, last + 0.1 + T1 + 0.1, right=1)
+    assert game.snapshot().right.phase is WeaponPhase.CHARGING
+    assert game.snapshot().right.stage is AttackStage.CONE
 
 
 def test_pause_discards_released_but_unresolved_attack():

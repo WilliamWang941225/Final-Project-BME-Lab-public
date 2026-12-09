@@ -414,6 +414,8 @@ class GameConfig:
     press_confirm: float = 0.06
     max_sample_gap: float = 0.25
     weapon: StagedWeaponDefinition = StagedWeaponDefinition()
+    # Both hands held at the weapon's top strength level this long start or resume the game.
+    grip_start_time: float = field(default=1.0, kw_only=True)
 
     def __post_init__(self):
         positions = (self.monster_initial_s, self.cart_initial_s)
@@ -425,7 +427,7 @@ class GameConfig:
         positive = (
             self.cart_radius, self.ghost_radius, self.spawn_lateral_max, self.spawn_ahead_min,
             self.spawn_ahead_max, self.despawn_distance, self.slow_duration, self.slow_multiplier,
-            self.force_off, self.force_on, self.max_sample_gap,
+            self.force_off, self.force_on, self.max_sample_gap, self.grip_start_time,
         )
         if not all(finite_number(value) and value >= 0 for value in nonnegative):
             raise ValueError("Game speeds, distances, and timings must be finite and nonnegative")
@@ -449,6 +451,11 @@ class GameConfig:
             raise ValueError("The right hand needs a staged weapon definition")
         if self.press_confirm > self.weapon.cone_time:
             raise ValueError("Press confirmation must fit within the weapon's cone time")
+
+    @property
+    def grip_start_strength(self) -> float:
+        """Both hands at or above this (the weapon's top strength level) count as a start grip."""
+        return self.weapon.levels[-1].min_strength
 
     @property
     def ghost_spawn_min_separation(self) -> float:
@@ -554,6 +561,7 @@ class GameSnapshot:
     chaser_staggered: bool = False
     shield_reach: float = 0.0       # world radius around the cart centre that the active shield covers
     boost_strength: float = 0.0     # extra speed (u/s) of the active boost
+    start_grip: float = 0.0         # 0-1 progress of the two-hand grip that starts / resumes the game
 
 
 @dataclass(frozen=True, slots=True)

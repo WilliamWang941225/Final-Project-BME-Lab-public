@@ -82,6 +82,20 @@ def test_force_controls_are_independent_clamped_and_ignore_repeats(app):
     assert state.left.phase is WeaponPhase.CHARGING
 
 
+def test_holding_f_and_j_starts_the_game_only_at_the_top_strength_level(app):
+    pump(app, *tap(pygame.K_q))                     # left hand 65%: below the top level
+    pump(app, press(pygame.K_f), press(pygame.K_j))
+    hold(app, 90)
+    assert app.game.snapshot().phase is GamePhase.WAITING
+    assert app.game.snapshot().start_grip == 0
+    pump(app, release(pygame.K_f), release(pygame.K_j), *tap(pygame.K_e))   # back to 75%
+    pump(app, press(pygame.K_f), press(pygame.K_j))
+    hold(app, 62)
+    state = app.game.snapshot()
+    assert state.phase is GamePhase.RUNNING
+    assert state.stats.shots == 0 and not state.right.armed
+
+
 def test_release_edges_in_one_frame_and_holding_through_the_cooldown(app):
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_f), press(pygame.K_j))
     hold(app, 84)

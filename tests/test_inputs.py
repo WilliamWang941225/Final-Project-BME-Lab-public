@@ -130,6 +130,51 @@ def test_signal_loss_pauses_and_resume_needs_reconnection_and_rest(app, emg):
     assert app.game.snapshot().stats.shots == 0
 
 
+def test_squeezing_both_hands_to_the_top_level_starts_the_run(app, emg):
+    hold(app, 2)                                            # the grip counts once the hands were seen at rest
+    emg.left = emg.right = 0.9
+    hold(app, 30)
+    waiting = app.game.snapshot()
+    assert waiting.phase is GamePhase.WAITING
+    assert 0.3 < waiting.start_grip < 1
+    events = hold(app, 40)
+    state = app.game.snapshot()
+    assert state.phase is GamePhase.RUNNING
+    assert state.elapsed > 0                                # the world steps without a Space press
+    # The starting squeeze is not an attack: the hands arm only once relaxed.
+    assert not [event for event in events if event.kind is EventKind.ATTACK]
+    assert state.right.phase is WeaponPhase.IDLE and not state.right.armed
+    assert state.left.phase is WeaponPhase.IDLE and not state.left.armed
+    emg.left = emg.right = 0.0
+    hold(app, 2)
+    assert app.game.snapshot().right.armed and app.game.snapshot().stats.shots == 0
+
+
+def test_squeezing_both_hands_resumes_after_a_pause(app, emg):
+    pump(app, *tap(pygame.K_SPACE))
+    emg.left = emg.right = 0.9
+    hold(app, 20)
+    pump(app, *tap(pygame.K_SPACE))
+    assert app.game.snapshot().phase is GamePhase.PAUSED
+    hold(app, 90)                                           # the squeeze from the run does not resume
+    assert app.game.snapshot().phase is GamePhase.PAUSED
+    emg.left = emg.right = 0.0
+    hold(app, 2)
+    emg.left = emg.right = 0.9
+    hold(app, 70)
+    assert app.game.snapshot().phase is GamePhase.RUNNING
+    assert app.pause_reason == ""
+
+
+def test_grip_does_not_start_while_the_source_is_disconnected(app, emg):
+    hold(app, 2)
+    emg.left = emg.right = 0.9
+    emg.connected = False
+    hold(app, 90)
+    assert app.game.snapshot().phase is GamePhase.WAITING
+    assert app.game.snapshot().start_grip == 0.0
+
+
 def test_disconnected_source_cannot_start_a_run(app, emg):
     emg.connected = False
     pump(app, *tap(pygame.K_SPACE))

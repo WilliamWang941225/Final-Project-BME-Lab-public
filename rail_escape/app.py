@@ -27,6 +27,8 @@ class GameApp:
     Brain state and hand strengths come from pluggable sources (keyboard mocks
     by default; EEG / EMG receivers). Commands always use the keyboard. A
     ``calibration`` flow, when given, runs before the game and again on C.
+    The game starts or resumes on Space (hands at rest) or on a two-hand grip
+    held at the top strength level (``GameSimulation.grip_start``).
     """
 
     def __init__(self, game: GameSimulation, *, force: ForceSource | None = None,
@@ -117,10 +119,11 @@ class GameApp:
             # A hardware source stopped delivering data. Never keep running
             # on its last value; resume needs reconnection and rest.
             self._suspend("signal")
-        elif (self._next_step_s is not None or self.game.phase is GamePhase.WAITING) and (
+        elif (self._next_step_s is not None or self.game.phase in (GamePhase.WAITING, GamePhase.PAUSED)) and (
             self._clock_s > self._last_sample_s
         ):
-            # Sample during preparation as well as during play.
+            # Sample during preparation and pauses as well as during play:
+            # a two-hand grip can start or resume the game.
             self._send_sample(self._clock_s)
 
         for event in events:
@@ -171,6 +174,12 @@ class GameApp:
             elif action is Action.QUIT:
                 self.running = False
                 break
+        # Both hands held at the top strength level start or resume, like Space.
+        if (self.running and not (focus_lost or stalled) and self._next_step_s is None
+                and self.input.connected and self.game.grip_start()):
+            self.help_open = False
+            self.pause_reason = ""
+            self._next_step_s = self._clock_s + STEP
         # Consume the observed edges at the committed world position.
         # Catch-up can otherwise end the run before a queued release casts.
         if self.running and not (focus_lost or stalled):
