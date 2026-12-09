@@ -13,7 +13,7 @@ Both hands share press confirmation, arming and cooldown (``_HandMachine``):
 
 ``StagedWeapon`` is the right hand: hold time picks nothing / cone / circle and
 the mean strength picks the radius. ``LeftHandAbility`` is the left hand: the
-fog selects shield or boost while preserving charge progress.
+fog selects shield or boost before each charge starts.
 """
 
 from collections import deque
@@ -241,23 +241,29 @@ class StagedWeapon(_HandMachine):
 
 
 class LeftHandAbility(_HandMachine):
-    """The current fog-selected ability uses the same charge progress."""
+    """A charge retains the ability selected when it starts."""
 
     def __init__(self, config: GameConfig):
-        self.kind = UtilityWeapon.BOOST
+        self.selected_kind = UtilityWeapon.BOOST
         self.queued: tuple[UtilityWeapon, float] | None = None
         self.cooldown_total = 0.0
         super().__init__(config)
+
+    @property
+    def kind(self) -> UtilityWeapon:
+        return self._charge_kind if self._charge_kind is not None else self.selected_kind
 
     @property
     def definition(self):
         return UTILITY_WEAPONS[self.kind]
 
     def _reset_charge(self):
+        self._charge_kind: UtilityWeapon | None = None
         self._last_charge_at = 0.0
         self._progress = 0.0
 
     def _begin_charge(self, timestamp: float):
+        self._charge_kind = self.selected_kind
         self._last_charge_at = timestamp
         self._progress = 0.0
 
@@ -292,7 +298,12 @@ class LeftHandAbility(_HandMachine):
 
     def snapshot(self, active: tuple[UtilityWeapon, float, float] | None) -> AbilitySnapshot:
         """``active`` is the running effect as (kind, remaining, total), if any."""
-        kind, locked = (active[0], True) if active is not None else (self.kind, False)
+        if active is not None:
+            kind, locked = active[0], True
+        elif self.queued is not None:
+            kind, locked = self.queued[0], True
+        else:
+            kind, locked = self.kind, self.charging
         remaining, total = (active[1], active[2]) if active is not None else (0.0, 0.0)
         return AbilitySnapshot(
             self.phase, kind, locked, self.charge_progress, UTILITY_WEAPONS[kind].min_charge,

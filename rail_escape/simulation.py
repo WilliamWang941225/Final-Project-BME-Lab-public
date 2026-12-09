@@ -44,6 +44,7 @@ from .model import (
     Hand,
     InputFrame,
     StationStop,
+    STATION_CHASER_SPEED_MULTIPLIER,
     UtilityWeapon,
     WeaponPhase,
     finite_number,
@@ -376,7 +377,9 @@ class GameSimulation:
         self._change_fog(delta)
 
     def _change_fog(self, delta: float) -> None:
-        self._fog, self._left.kind = resolve_fog(self._fog, delta, self.phase, self._left.kind)
+        self._fog, self._left.selected_kind = resolve_fog(
+            self._fog, delta, self.phase, self._left.selected_kind,
+        )
 
     def _advance_rail(self, dt: float) -> float:
         # A fixed step first updates velocity within the acceleration limit,
@@ -390,6 +393,8 @@ class GameSimulation:
         self._speed += change
         finish_time = (self.track.length - self._cart_s) / self._speed if self._speed > 0 else inf
         monster_speed = 0.0 if self._elapsed < self._chaser_stagger_until else self.config.monster_speed
+        if self._station.dwell_remaining(self._elapsed) > 0:
+            monster_speed *= STATION_CHASER_SPEED_MULTIPLIER
         closing_speed = monster_speed - self._speed
         gap = self._cart_s - self._monster_s
         shielded = self._elapsed < self._shield_until
@@ -454,6 +459,8 @@ class GameSimulation:
             strength = definition.max_strength * charge
             duration = definition.max_duration * charge
             if kind is UtilityWeapon.BOOST:
+                self._slow_remaining = self._attack_slow_remaining = 0.0
+                self._pending_attack_slows.clear()
                 self._boost_speed, self._boost_until, self._boost_total = strength, self._elapsed + duration, duration
                 events.append(GameEvent(EventKind.BOOST, pos=origin))
             else:

@@ -383,7 +383,7 @@ def test_left_hand_also_charges_when_its_cooldown_ends_mid_hold():
     sample(game, 1.20, left=1, brain=BrainState.RELAX)
     sample(game, 1.40, left=1, brain=BrainState.RELAX)
     left = game.snapshot().left
-    assert left.kind is UtilityWeapon.BOOST and not left.locked
+    assert left.kind is UtilityWeapon.BOOST and left.locked
     assert left.charge == pytest.approx(0.2 / boost.charge_time)
 
 
@@ -400,7 +400,7 @@ def test_left_hand_uses_boost_in_low_fog(brain, kind):
     assert game.snapshot().left.kind is kind and not game.snapshot().left.locked
     hold(game, 0.05, 0.80, left=1, brain=brain)
     left = game.snapshot().left
-    assert (left.phase, left.kind, left.locked) == (WeaponPhase.CHARGING, kind, False)
+    assert (left.phase, left.kind, left.locked) == (WeaponPhase.CHARGING, kind, True)
     definition = UTILITY_WEAPONS[kind]
     target = game.config.speed_for(brain) * definition.charge_speed_multiplier
     assert game.snapshot().target_speed == pytest.approx(target)
@@ -426,24 +426,25 @@ def test_left_hand_uses_boost_in_low_fog(brain, kind):
     assert (game.snapshot().shield_reach, game.snapshot().boost_strength) == (0, 0)
 
 
-def test_fog_switch_preserves_charge_and_casts_the_new_ability():
-    game = running()
-    hold(game, 0.05, 0.30, left=1)
+@pytest.mark.parametrize("initial_fog, changed_fog, original, next_kind, event_kind", [
+    (0.0, 0.85, UtilityWeapon.BOOST, UtilityWeapon.SHIELD, EventKind.BOOST),
+    (0.85, 0.0, UtilityWeapon.SHIELD, UtilityWeapon.BOOST, EventKind.SHIELD),
+])
+def test_fog_switch_waits_until_left_hand_releases(initial_fog, changed_fog, original, next_kind, event_kind):
+    game = running(monster_speed=0)
+    game._change_fog(initial_fog - game.snapshot().fog)
+    hold(game, 0.05, 0.60, left=1)
     charge = game.snapshot().left.charge
-    game.step(4)
+    game._change_fog(changed_fog - game.snapshot().fog)
+    game._change_fog(0.65 - game.snapshot().fog)
     left = game.snapshot().left
-    assert left.kind is UtilityWeapon.SHIELD
-    assert left.phase is WeaponPhase.CHARGING
+    assert (left.phase, left.kind, left.locked) == (WeaponPhase.CHARGING, original, True)
     assert left.charge == pytest.approx(charge)
-    sample(game, 0.35)
-    game.step(0)
-    assert game.snapshot().shield_remaining > 0
-    assert game.snapshot().boost_remaining == 0
-
-    sample(game, 0.40, brain=BrainState.RELAX)
-    game.step(3)
-    assert game.snapshot().fog <= 0.45
-    assert game.snapshot().left.kind is UtilityWeapon.BOOST
+    sample(game, 0.65, brain=BrainState.STROOP)
+    assert [event.kind for event in game.step(0)] == [event_kind]
+    assert game.snapshot().left.kind is original
+    game.step(game.snapshot().left.active_remaining + 0.01)
+    assert game.snapshot().left.kind is next_kind
 
 
 def test_waiting_fog_carries_into_the_round_without_advancing_the_world():
@@ -452,7 +453,7 @@ def test_waiting_fog_carries_into_the_round_without_advancing_the_world():
     hold(game, 0.0, 3.5)
     prepared = game.snapshot()
     assert prepared.fog >= 0.60
-    assert prepared.left.kind is UtilityWeapon.SHIELD
+    assert prepared.left.kind is UtilityWeapon.BOOST
     assert (prepared.elapsed, prepared.cart_s, prepared.monster_s) == (
         before.elapsed, before.cart_s, before.monster_s
     )

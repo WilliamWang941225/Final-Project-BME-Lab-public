@@ -94,12 +94,14 @@ def test_left_hand_uses_fog_accumulated_during_preparation(app, emg):
     hold(app, 220)
     prepared = app.game.snapshot()
     assert prepared.fog >= 0.60
-    assert prepared.left.kind is UtilityWeapon.SHIELD
+    assert prepared.left.kind is UtilityWeapon.BOOST
     pump(app, *tap(pygame.K_SPACE))
+    hold(app, 90)
+    assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD
     emg.left = 0.8
     hold(app, 30)
     assert app.game.snapshot().left.kind is UtilityWeapon.SHIELD
-    assert not app.game.snapshot().left.locked
+    assert app.game.snapshot().left.locked
     emg.left = 0.0
     hold(app, 2)
     assert app.game.snapshot().shield_remaining > 0

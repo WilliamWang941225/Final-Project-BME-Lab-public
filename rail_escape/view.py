@@ -11,7 +11,8 @@ from .calibration import CalibrationScreen
 from .geometry import AttackArea, AttackShape, Position, Track
 from .inputs import InputStatus
 from .model import (
-    DEMO_FOURTH_SECTION_S, DEMO_STATION_S, DEMO_THIRD_SECTION_ENTRY, DEMO_TRACK,
+    DEMO_FOURTH_SECTION_S, DEMO_RECOVERY_SECTION_S, DEMO_SECOND_SECTION_S,
+    DEMO_STATION_S, DEMO_THIRD_SECTION_ENTRY, DEMO_TRACK,
     AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot, UtilityWeapon,
     WeaponPhase, WeaponSnapshot,
     UTILITY_WEAPONS, AbilitySnapshot, AttackStage, BrainState, EventKind, GameEvent, GamePhase, GameSnapshot,
@@ -32,9 +33,10 @@ MAX_FOG_PIXELS_PER_UNIT = 100
 FLOOR_TILE_SIZE = 3
 FOG_CLEAR_DISTANCE = 3.0
 FOG_OPAQUE_DISTANCE = 10.0
+FOG_DENSE_OPAQUE_DISTANCE = 7.0
 FOG_BASE_OPACITY = 0.25
-FOG_MAX_OPACITY = 0.88
-FOG_NEAR_FACTOR = 0.18
+FOG_MAX_OPACITY = 0.816
+FOG_NEAR_FACTOR = 0.165
 FOG_COLOR = (245, 248, 250)
 TEXT = (232, 247, 238)
 MUTED = (155, 185, 176)
@@ -163,7 +165,7 @@ class GameView:
         self._landmarks: list[tuple[Position, str]] = []
         self._cliff: list[tuple[Position, float]] = []
         if track == DEMO_TRACK:
-            self._zones = (track.project((114, 6)), track.project((121, 100)),
+            self._zones = (DEMO_SECOND_SECTION_S, DEMO_RECOVERY_SECTION_S,
                            track.project(DEMO_THIRD_SECTION_ENTRY), DEMO_FOURTH_SECTION_S)
             second, rest, third, fourth = self._zones
             rock_rng = Random(seed + 617)
@@ -241,7 +243,7 @@ class GameView:
         props = []
         demo = self.track == DEMO_TRACK
         if demo:
-            rest_start = self.track.project((121, 100))
+            rest_start = DEMO_RECOVERY_SECTION_S
             third_start = self.track.project(DEMO_THIRD_SECTION_ENTRY)
             corridor_min_x = self.track.position_at(rest_start)[0] - 12
             corridor_max_x = self.track.position_at(DEMO_FOURTH_SECTION_S)[0] + 12
@@ -373,7 +375,8 @@ class GameView:
     def _draw_fog(self, snapshot: GameSnapshot, tiles, fog_color) -> None:
         self._fog_layer.fill((0, 0, 0, 0))
         max_opacity = FOG_BASE_OPACITY + (FOG_MAX_OPACITY - FOG_BASE_OPACITY) * snapshot.fog
-        transition_width = FOG_OPAQUE_DISTANCE - FOG_CLEAR_DISTANCE
+        opaque_distance = FOG_OPAQUE_DISTANCE + (FOG_DENSE_OPAQUE_DISTANCE - FOG_OPAQUE_DISTANCE) * snapshot.fog
+        transition_width = opaque_distance - FOG_CLEAR_DISTANCE
         cart_x, cart_y = snapshot.cart_pos
         half = FLOOR_TILE_SIZE / 2
         subdivisions = 3
@@ -383,7 +386,7 @@ class GameView:
             dx, dy = abs(x - cart_x), abs(y - cart_y)
             nearest = hypot(max(0.0, dx - half), max(0.0, dy - half))
             farthest = hypot(dx + half, dy + half)
-            if farthest <= FOG_CLEAR_DISTANCE or nearest >= FOG_OPAQUE_DISTANCE:
+            if farthest <= FOG_CLEAR_DISTANCE or nearest >= opaque_distance:
                 factor = FOG_NEAR_FACTOR if farthest <= FOG_CLEAR_DISTANCE else 1.0
                 pygame.draw.polygon(self._fog_layer, (*fog_color, round(255 * max_opacity * factor)), tile)
                 continue
