@@ -9,8 +9,8 @@
 // 輸出格式：每 20 ms (50 Hz) 一行 "左手RMS,右手RMS\n"，單位 ADC counts，例如 "12.35,8.10"
 // 如果左右手接反了，只要對調下面 LEFT_PIN / RIGHT_PIN 即可。
 
-const uint8_t  LEFT_PIN   = A1;
-const uint8_t  RIGHT_PIN  = A0;
+const uint8_t  LEFT_PIN   = A3;
+const uint8_t  RIGHT_PIN  = A2;
 const uint8_t  PINS[2]    = {LEFT_PIN, RIGHT_PIN};   // 通道 0 = 左, 通道 1 = 右
 
 const uint16_t FS         = 1000;                    // 每個通道取樣率 1 kHz

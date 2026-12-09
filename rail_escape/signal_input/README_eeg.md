@@ -66,7 +66,7 @@ scikit-learn 一律 1.9.1。這個 3.11 環境不需要 pygame-ce 或 shapely。
 
 ### 運作方式
 
-保留最近 N 秒（5 秒或 3 秒，由模型決定）的原始訊號，每隔 `--hop` 秒算一次 6 維特徵
+保留最近 N 秒（5 秒或 3 秒，由模型決定）的原始訊號，每隔 `--hop` 秒（預設的快速模式 0.5 秒，`--slow` 為 1 秒）算一次 6 維特徵
 （5 個 log10 頻帶功率 + log10(Alpha/Gamma)），丟進模型得到 P(Focus)（0 到 1），再平滑，並依 P(Focus) 的走向判斷狀態
 （`--hi` / `--lo`，見下表）。
 第一筆輸出要等累積滿一個窗（3 或 5 秒）。
@@ -74,14 +74,14 @@ scikit-learn 一律 1.9.1。這個 3.11 環境不需要 pygame-ce 或 shapely。
 ### 常用指令
 
 ```
-# 搭配遊戲：接 BrainLink，個人校正（每個狀態 20 秒）顯示在遊戲視窗、由遊戲指揮，完成後輸出送給遊戲
+# 搭配遊戲：接 BrainLink，個人校正（放鬆→專注→放鬆→專注，每段 20 秒）顯示在遊戲視窗、由遊戲指揮，完成後輸出送給遊戲
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --game-calibrate --udp 127.0.0.1:9000
 
 # 不開遊戲：在終端機按 Enter 做個人校正（每個狀態 40 秒）
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --calibrate 40
 
-# 不校正，直接用群體模型；低延遲模式（不平滑，狀態較易閃爍，適合直接用 p_focus 做連續控制）
-python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --fast
+# 不校正，直接用群體模型；慢速模式（每 1 秒一筆、平滑，狀態較穩但反應較慢）
+python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source brainlink --port <COM埠> --slow
 
 # 沒有頭戴裝置時，用錄好的檔案當串流測試 (--speed 0 = 不等待)
 python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.joblib --source replay --file 某個錄音.txt --speed 0
@@ -107,12 +107,15 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 | `--speed` | `replay` 播放速度，0 = 最快 | 1 |
 | `--calibrate N` | 即時個人校正：放鬆、專注各錄 N 秒（建議 40） | 0（不校正） |
 | `--calib-relax` / `--calib-focus` | `replay` 模式的校正檔 | |
-| `--game-calibrate [N]` | 由遊戲視窗指揮的個人校正，各錄 N 秒（只寫 `--game-calibrate` = 20 秒）；需要 `--udp`，不能和上面兩種校正同時用 | 不使用 |
-| `--hop` | 輸出間隔（秒） | 1.0 |
-| `--ema` | P(Focus) 指數平滑係數，1 = 不平滑 | 0.5 |
-| `--hi` / `--lo` | 狀態門檻（看 P(Focus) 的走向）：下降且 ≤hi 轉 Relax、上升且 ≥lo 轉 Focus；高於 hi 一定是 Focus、低於 lo 一定是 Relax；第一筆 ≥hi 才算 Focus | 0.8 / 0.65 |
-| `--fast` | 低延遲模式，等同 `--hop 0.5 --ema 1 --hi 0.85 --lo 0.65`（不平滑，狀態較易閃爍） | 關 |
+| `--game-calibrate [N]` | 由遊戲視窗指揮的個人校正：放鬆 → 專注 → 放鬆 → 專注，每段 N 秒（只寫 `--game-calibrate` = 20 秒，每類共 40 秒）；需要 `--udp`，不能和上面兩種校正同時用 | 不使用 |
+| `--fast` | 快速模式：`--hop 0.5 --ema 1 --hi 0.85 --lo 0.65`（每 0.5 秒一筆、不平滑） | **預設** |
+| `--slow` | 慢速模式：`--hop 1 --ema 0.5 --hi 0.8 --lo 0.65`（每 1 秒一筆、平滑，狀態較穩但反應較慢）；不能和 `--fast` 同時用 | 關 |
+| `--hop` | 輸出間隔（秒） | 依模式（0.5 / 1.0） |
+| `--ema` | P(Focus) 指數平滑係數，1 = 不平滑 | 依模式（1 / 0.5） |
+| `--hi` / `--lo` | 狀態門檻（看 P(Focus) 的走向）：下降且 ≤hi 轉 Relax、上升且 ≥lo 轉 Focus；高於 hi 一定是 Focus、低於 lo 一定是 Relax；第一筆 ≥hi 才算 Focus | 依模式（0.85 / 0.65、0.8 / 0.65） |
 | `--udp host:port` | 把每筆結果以 JSON 送出 | 不送 |
+
+`--hop` / `--ema` / `--hi` / `--lo` 有明確指定時會覆蓋模式的值，例如 `--slow --hi 0.9`。啟動時會印出目前的模式與數值。
 
 ### 個人校正
 
@@ -120,20 +123,22 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 每段的前 3 秒會丟掉（狀態轉換期）。之後用這些資料訓練一個個人模型，與群體模型各占 50% 混合。
 個人模型**不會存檔**，每次使用前都要重新校正。校正結束後程式才開始輸出。
 
-加 `--game-calibrate`（每段預設 20 秒；需要 `--udp`）時，不在終端機按 Enter，而是由遊戲視窗指揮，並顯示錄製進度：
+加 `--game-calibrate`（每段預設 20 秒；需要 `--udp`）時，不在終端機按 Enter，而是由遊戲視窗指揮，並顯示錄製進度。
+依序錄 **放鬆 → 專注 → 放鬆 → 專注** 四段（每段都按 Space 開始），每類共 2 段、預設共 40 秒：
 
 - **放鬆**：閉眼休息 20 秒，錄完遊戲會「嗶」一聲提示睜眼。
-- **專注**：注視靜止亮點 20 秒。亮點在隨機時間變暗共 6 次（變暗後不會再變亮），每次變暗後 1 秒內按 Space 算命中。
-  專注錄完後本程式進入 `review` 等遊戲判斷：命中率 = 命中 ÷（6 + 誤按次數），≥ 80% 遊戲送 `fit` 建立個人模型，
-  否則遊戲送 `record focus`，**只重錄專注**這一段（放鬆那段保留）。
+- **專注**：注視紅點 20 秒。紅點在隨機時間瞬間消失（每段最多 6 次），消失後一直不見，直到按 Space 才回來
+  （同樣的紅色，深淺不變），下一次消失排在紅點回來之後。消失後 1 秒內按算命中，超過 1 秒才按算未命中，紅點還在時按算誤按。
+  每段專注錄完後本程式進入 `review` 等遊戲判斷：命中率 = 命中 ÷（消失次數 + 誤按次數），≥ 80% 遊戲送 `accept`
+  （第一段專注 → 進入下一段；最後一段專注 → 建立個人模型），否則遊戲送 `record focus`，**只重錄這一段專注**（其他段保留）。
 - **Stroop 不校正。**
 
-遊戲端按 `S` 可略過校正（只用群體模型，之前校正留下的個人模型也會丟掉），`R` 從放鬆重錄；失敗時（例如有效窗太少）會顯示原因並可重錄。
-遊戲**每次開啟**都會先送 `restart`，直到本程式回報「放鬆／等待中」才開始，所以上一個遊戲視窗留下的進度（例如已錄完放鬆）不會讓兩邊步驟錯開；
+遊戲端按 `S` 可略過校正（只用群體模型，之前校正留下的個人模型也會丟掉），`R` 從第 1 段重錄；失敗時（例如有效窗太少）會顯示原因並可重錄。
+遊戲**每次開啟**都會先送 `restart`，直到本程式回報「第 1 段放鬆／等待中」才開始，所以上一個遊戲視窗留下的進度（例如已錄到第 3 段）不會讓兩邊步驟錯開；
 本程式已在輸出判斷結果時也會照樣重新校正。開始輸出後，遊戲按 `C` 會請本程式重新校正。
-兩邊共用同一個 UDP 通道：遊戲把指令回送到狀態封包的來源位址，協定見 `eeg_game_calibration.py`。
+兩邊共用同一個 UDP 通道：遊戲把指令回送到狀態封包的來源位址，指令帶有段落編號，屬於別段的指令（例如晚到的重送）會被忽略；協定見 `eeg_game_calibration.py`。
 
-20 秒扣掉開頭 3 秒的轉換期後，5 秒窗約有 7 個、3 秒窗約有 15 個校正窗（至少需要 5 個）。
+每段扣掉開頭 3 秒的轉換期後各段分開切窗（不會有窗跨過兩段的接縫）。每類兩段合計，5 秒窗約有 14 個、3 秒窗約有 30 個校正窗（每類至少需要 5 個）。
 
 ### 輸出
 
@@ -165,7 +170,7 @@ python rail_escape/signal_input/realtime_focus.py --model focus_relax_model_3s.j
 | Relax→Focus 反應\* | 約 1.6 秒 | 約 1.1 秒 |
 | Focus→Relax 反應\* | 約 3.3 秒 | 約 2.3 秒 |
 
-\* 用 Focus 振幅變化明顯的 4 位受試者的錄音、`--fast` 模式重播量到的，實機通常更慢。
+\* 用 Focus 振幅變化明顯的 4 位受試者的錄音、快速模式（預設）重播量到的，實機通常更慢；`--slow` 會再多約 1 秒以上。
 
 ## 5. 接遊戲
 
@@ -212,7 +217,7 @@ while running:
 
 ### 設計建議
 
-- 遊戲用 `state` 當開關時，`realtime_focus.py` **不要加 `--fast`**：預設的遲滯（≥0.6 轉 Focus、≤0.4 轉 Relax）可避免狀態來回跳。`--fast` 沒有遲滯，比較適合直接用 `display` / `p_focus` 做連續控制。
+- 預設的快速模式每 0.5 秒一筆、不平滑，`state` 跟著每一筆 P(Focus) 的走向（`--hi` / `--lo`）變化，反應快但在 lo～hi 之間可能較常切換。實際遊玩時若狀態跳動太頻繁，改用 `--slow`（每 1 秒一筆、平滑）。
 - `valid` 為 False（電極接觸不良、訊號平坦）時 `state` 是沿用上一筆，遊戲應當作「沒有輸入」處理，而不是繼續用舊狀態。
 - 準確率有限（見第 9 節），遊戲設計要能容忍判斷錯誤。
 - 一定處理 `brain.connected == False`（藍牙隨時會斷），並保留鍵盤操作的備案。
@@ -286,7 +291,7 @@ python -m pytest tests/signal_input -q
 - 只有單通道 Fp1，21 位受試者；跨受試者逐窗準確率約 70%，21 人中只有 8 到 9 人超過 75%，個體差異很大，部分受試者接近或低於隨機猜測。
 - 準確率高的受試者，專注時訊號振幅明顯變大（振幅比與準確率的 Spearman 相關係數 0.79）。這可能反映眼動或額頭肌肉活動，而不只是腦波；這一點沒有驗證。
 - 個人校正的混合權重與參數是看過這 21 人的結果後決定的，校正後的準確率略偏樂觀。
-- 反應延遲來自窗長，`--fast` 只能去掉平滑與遲滯造成的延遲。
+- 反應延遲主要來自窗長；預設的快速模式已去掉平滑造成的延遲（`--slow` 會多出這部分）。
 - 沒有使用 B-1：它需要整批資料與已知類別比例，無法即時。
 
 ## 10. 疑難排解

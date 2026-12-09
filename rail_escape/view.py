@@ -81,7 +81,7 @@ STAGE_COLORS = {AttackStage.CHARGING: (168, 186, 180), AttackStage.CONE: AMBER, 
 SHAPE_COLORS = {AttackShape.CONE: AMBER, AttackShape.CIRCLE: TEAL}
 # Strength level bands run from cool to hot; more levels interpolate along these stops.
 LEVEL_RAMP = ((96, 168, 196), (116, 218, 174), (236, 214, 110), (255, 140, 96))
-DOT_LIGHT = (255, 250, 232)   # the focus calibration dot at full brightness
+DOT_RED = (235, 64, 64)       # the focus calibration dot (vanishes and comes back, never changes shade)
 
 # ---- left-hand ability effects --------------------------------------------------
 # Shield (Relax): a calm blue bubble of hex cells that breathes, warns by flickering and shatters.
@@ -1331,13 +1331,17 @@ class GameView:
         if screen.visual == "eyes_closed":
             self._closed_eye(640, middle - 30)
         elif screen.visual == "dot":
-            # A still dot on a dark well; each dim is one fixed step darker and never recovers.
+            # A red dot on a dark well: it vanishes at once and comes back, the same red, on Space.
             pygame.draw.circle(self.screen, (6, 16, 18), (640, middle - 20), 30)
-            level = max(0.0, min(1.0, screen.brightness))
-            pygame.draw.circle(self.screen, mix((6, 16, 18), DOT_LIGHT, level), (640, middle - 20), 11)
+            if screen.dot_visible:
+                pygame.draw.circle(self.screen, DOT_RED, (640, middle - 20), 12)
         elif screen.visual == "emg":
             for i, (name, level) in enumerate(screen.bars):
                 self._calibration_bar(pygame.Rect(400, middle - 52 + i * 40, 520, 18), self.label(*name), level, screen.bands)
+        for i, (name, value) in enumerate(screen.readings):  # a step's result, e.g. the recorded RMS
+            x = round(640 + (i - (len(screen.readings) - 1) / 2) * 260)
+            self._text(self.label(*name), x, middle - 62, 16, MUTED, center=True)
+            self._text(f"{value:.2f}", x, middle - 40, 44, AMBER if screen.warning else TEAL, bold=True, center=True)
         if screen.countdown is not None:
             self._text(f"{ceil(screen.countdown)}", 640, middle - 58, 64, AMBER, bold=True, center=True)
             self._text(self.label("準備…", "Get ready…"), 640, middle + 14, 16, MUTED, center=True)

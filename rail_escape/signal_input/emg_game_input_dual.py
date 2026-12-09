@@ -142,6 +142,7 @@ class EMGReader:
             L, R = self._collect(rest_s if step.kind == "rest" else flex_s)
             channel = self.left if step.hand == "left" else self.right
             value = step_value(step, L if step.hand == "left" else R)
+            print(f"  {step.short[0]} RMS = {value:.2f}")
             if step.kind == "rest":
                 channel.rest = value
             else:

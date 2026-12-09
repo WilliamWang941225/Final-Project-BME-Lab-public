@@ -2,9 +2,13 @@
 """
 realtime_focus.py -- 即時「專注 / 放鬆」判斷
 
-做法：保留最近 5 秒的 512 Hz 原始訊號 (環形緩衝)，每隔 hop 秒 (預設 1 秒) 用
+做法：保留最近 5 秒的 512 Hz 原始訊號 (環形緩衝)，每隔 hop 秒用
 bci_core 算同樣的 6 維特徵，丟進 train_focus_relax.py 訓練好的模型，輸出
 P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
+
+模式 (見 MODES；另外指定 --hop / --ema / --hi / --lo 會覆蓋模式的值)
+  fast (預設) : 每 0.5 秒輸出、不平滑 (hop 0.5, ema 1, hi 0.85, lo 0.65)
+  slow (--slow): 每 1 秒輸出、平滑   (hop 1.0, ema 0.5, hi 0.8, lo 0.65)
 
 延遲：第一個輸出要等累積 5 秒資料；之後每 hop 秒更新一次，反映的是「最近 5 秒」。
 
@@ -20,15 +24,16 @@ P(Focus)。不使用 B-1，所以可以逐窗即時輸出。
 
 個人校正 (選用，--calibrate 秒數)：先錄 Relax、再錄 Focus 各 N 秒 (建議 40 秒)，
 程式會訓練一個個人模型，與群體模型各占 50% 混合 (評估結果見 results_focus_relax.txt)。
-搭配遊戲時改用 --game-calibrate (預設每段 20 秒，需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮
-(放鬆閉眼、專注注視亮點)，遊戲每次開啟都從放鬆開始，遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
+搭配遊戲時改用 --game-calibrate (預設每段 20 秒，需要 --udp)：校正步驟顯示在遊戲視窗、由遊戲指揮，
+依序錄 放鬆 → 專注 → 放鬆 → 專注 (每類共 2 段；放鬆閉眼、專注注視紅點，紅點消失就按 Space)，
+遊戲每次開啟都從第 1 段開始，遊戲裡按 C 可以重新校正 (協定見 eeg_game_calibration.py)。
 
 範例 (在 repo 根目錄；--model 只寫檔名時，會到這個資料夾找)
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --speed 0
   python rail_escape/signal_input/realtime_focus.py --source replay --file test.txt --calib-relax r.txt --calib-focus f.txt
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --calibrate 40 --udp 127.0.0.1:9000
   python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --game-calibrate --udp 127.0.0.1:9000
-  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --fast          # 低延遲模式
+  python rail_escape/signal_input/realtime_focus.py --source brainlink --port COM5 --slow          # 慢速、平滑模式
 """
 import argparse
 import collections
@@ -54,6 +59,13 @@ else:                                             # python rail_escape/signal_in
     import eeg_game_calibration as game_calib
 
 HERE = Path(__file__).resolve().parent
+
+# 輸出模式：輸出間隔 hop (秒)、P(Focus) 平滑係數 ema (1 = 不平滑)、狀態門檻 hi / lo (見 next_state)
+MODES = {
+    "fast": dict(hop=0.5, ema=1.0, hi=0.85, lo=0.65),   # 預設：低延遲，不平滑
+    "slow": dict(hop=1.0, ema=0.5, hi=0.8, lo=0.65),    # 每 1 秒、平滑，狀態較穩
+}
+DEFAULT_MODE = "fast"
 
 
 def resolve_model(path):
@@ -90,11 +102,19 @@ class FocusEngine:
 
     # ---- optional personal calibration -------------------------------------
     def calibrate(self, relax, focus, skip_seconds=3.0, min_windows=5):
-        """relax / focus: 各一段連續的原始訊號 (1-D)。前 skip_seconds 秒丟掉 (狀態轉換期)。"""
+        """relax / focus: 一段連續的原始訊號 (1-D 陣列)，或多段 (list，例如遊戲內校正的兩段)。
+
+        每段的前 skip_seconds 秒丟掉 (狀態轉換期)，各段分開切窗再合併，所以不會有窗跨過兩段的接縫。
+        """
         X, y = [], []
-        for arr, label in ((relax, 0), (focus, 1)):
-            arr = np.asarray(arr, dtype=np.float64)[int(skip_seconds * self.fs):]
-            feats = core.recording_to_features(arr, self.window_seconds, self.overlap_ratio, self.mode, self.nperseg)
+        for segments, label in ((relax, 0), (focus, 1)):
+            if isinstance(segments, np.ndarray) and segments.ndim == 1:
+                segments = [segments]
+            feats = np.vstack([
+                core.recording_to_features(np.asarray(seg, dtype=np.float64)[int(skip_seconds * self.fs):],
+                                           self.window_seconds, self.overlap_ratio, self.mode, self.nperseg)
+                for seg in segments
+            ])
             if len(feats) < min_windows:
                 raise ValueError(f"{core.CLASS_NAMES[label]} 校正資料太短或無效，只得到 {len(feats)} 個窗，"
                                  f"至少需要 {min_windows} 個 (約 {int(self.window_seconds + 2 * min_windows)} 秒)")
@@ -320,10 +340,7 @@ def bar(p, width=20):
     return "█" * n + "░" * (width - n)
 
 
-def main():
-    # 輸出導向檔案 / pipe 時，Windows 用系統編碼 (例如 cp950)，進度條的 █░ 會讓 print 當掉。
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="replace")
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default="focus_relax_model.joblib",
                     help="模型檔；只寫檔名時會在 realtime_focus.py 所在資料夾尋找")
@@ -335,22 +352,42 @@ def main():
     ap.add_argument("--calibrate", type=float, default=0.0, help="即時個人校正：每個狀態錄幾秒 (建議 40；0=不校正)")
     ap.add_argument("--game-calibrate", type=float, nargs="?", default=0.0, const=game_calib.DEFAULT_SECONDS,
                     metavar="SECONDS",
-                    help=f"由遊戲視窗指揮的個人校正：每個狀態錄幾秒 (只寫 --game-calibrate = "
+                    help=f"由遊戲視窗指揮的個人校正：放鬆→專注→放鬆→專注，每段錄幾秒 (只寫 --game-calibrate = "
                          f"{game_calib.DEFAULT_SECONDS:g} 秒；需要 --udp)")
     ap.add_argument("--calib-relax", help="replay 模式的 Relax 校正檔")
     ap.add_argument("--calib-focus", help="replay 模式的 Focus 校正檔")
-    ap.add_argument("--hop", type=float, default=1.0, help="輸出間隔 (秒)")
-    ap.add_argument("--ema", type=float, default=0.5, help="P(Focus) 的指數平滑係數 (1=不平滑)")
-    ap.add_argument("--hi", type=float, default=0.8,
-                    help="P(Focus) 下降且 <= hi 時轉 Relax；第一筆 >= hi 才算 Focus")
-    ap.add_argument("--lo", type=float, default=0.65, help="P(Focus) 上升且 >= lo 時轉 Focus")
-    ap.add_argument("--fast", action="store_true",
-                    help="低延遲模式：每 0.5 秒輸出、不平滑 (等同 --hop 0.5 --ema 1 --hi 0.85 --lo 0.65)；"
-                         "狀態可能較容易閃爍")
+    mode = ap.add_mutually_exclusive_group()
+    fast, slow = MODES["fast"], MODES["slow"]
+    mode.add_argument("--fast", dest="mode", action="store_const", const="fast",
+                      help=f"快速模式 (預設)：每 {fast['hop']:g} 秒輸出、不平滑 (hop {fast['hop']:g}, ema {fast['ema']:g}, "
+                           f"hi {fast['hi']:g}, lo {fast['lo']:g})")
+    mode.add_argument("--slow", dest="mode", action="store_const", const="slow",
+                      help=f"慢速模式：每 {slow['hop']:g} 秒輸出、平滑 (hop {slow['hop']:g}, ema {slow['ema']:g}, "
+                           f"hi {slow['hi']:g}, lo {slow['lo']:g})；狀態較穩但反應較慢")
+    ap.set_defaults(mode=DEFAULT_MODE)
+    ap.add_argument("--hop", type=float, help="輸出間隔 (秒)；預設依模式")
+    ap.add_argument("--ema", type=float, help="P(Focus) 的指數平滑係數 (1=不平滑)；預設依模式")
+    ap.add_argument("--hi", type=float,
+                    help="P(Focus) 下降且 <= hi 時轉 Relax；第一筆 >= hi 才算 Focus；預設依模式")
+    ap.add_argument("--lo", type=float, help="P(Focus) 上升且 >= lo 時轉 Focus；預設依模式")
     ap.add_argument("--udp", help="把每筆結果以 JSON 送到 host:port，例如 127.0.0.1:9000")
-    args = ap.parse_args()
-    if args.fast:
-        args.hop, args.ema, args.hi, args.lo = 0.5, 1.0, 0.85, 0.65
+    return ap
+
+
+def apply_mode(args):
+    """--hop / --ema / --hi / --lo 沒有指定的，用 --fast / --slow 模式的值補上 (明確指定的優先)。"""
+    for name, value in MODES[args.mode].items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    return args
+
+
+def main():
+    # 輸出導向檔案 / pipe 時，Windows 用系統編碼 (例如 cp950)，進度條的 █░ 會讓 print 當掉。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    ap = build_parser()
+    args = apply_mode(ap.parse_args())
     if args.game_calibrate > 0 and not args.udp:
         ap.error("--game-calibrate 需要 --udp (遊戲透過同一個 UDP 通道指揮校正)")
     if args.game_calibrate > 0 and (args.calibrate > 0 or args.calib_relax or args.calib_focus):
@@ -360,6 +397,7 @@ def main():
     engine = FocusEngine(bundle, hop_seconds=args.hop, ema=args.ema, hi=args.hi, lo=args.lo)
     print(f"模型: {bundle['model_name']}  (用 {bundle['n_subjects']} 人訓練, "
           f"LOSO 準確率 {bundle['loso_mean']:.3f} +/- {bundle['loso_std']:.3f})")
+    print(f"模式: {args.mode} (每 {args.hop:g} 秒輸出, ema={args.ema:g}, hi={args.hi:g}, lo={args.lo:g})")
 
     if args.source == "replay":
         if not args.file:

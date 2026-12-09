@@ -462,7 +462,7 @@ def test_keyboard_sources_need_no_calibration():
 
 
 def test_view_draws_the_calibration_screen(calibrating):
-    from rail_escape.view import GameView, WINDOW_SIZE
+    from rail_escape.view import DOT_RED, GameView, WINDOW_SIZE
 
     app, _ = calibrating
     pygame.font.init()
@@ -474,19 +474,26 @@ def test_view_draws_the_calibration_screen(calibrating):
         drawn = {}
         for visual in ("", "eyes_closed", "dot", "emg"):
             calibration = CalibrationScreen(("校正", "Calibration"), 2, 5, (("說明", "Instructions"),), None,
-                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, 0.6,
+                                            (("R", "R"),), ("提示", "Note"), True, 0.5, 1.2, visual, True,
                                             ((("左手", "Left"), 0.6),), (0.05, 0.3, 0.5, 0.7), 1, 2)
             view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration, can_calibrate=True)
             drawn[visual] = pygame.image.tobytes(screen, "RGB")
             assert drawn[visual] != plain
         assert drawn["eyes_closed"] != drawn[""] and drawn["dot"] != drawn[""]
-        bright = CalibrationScreen(("校正", "Calibration"), 2, 2, (), visual="dot", brightness=1.0)
-        dim = replace(bright, brightness=0.34)
+        showing = CalibrationScreen(("校正", "Calibration"), 2, 4, (), visual="dot", dot_visible=True)
+        vanished = replace(showing, dot_visible=False)
         colours = []
-        for calibration in (bright, dim):
+        for calibration in (showing, vanished):
             view.draw(app.game.snapshot(), app.input.status(), (), calibration=calibration)
-            colours.append(screen.get_at((640, 310)))
-        assert sum(colours[1][:3]) < sum(colours[0][:3])      # the dimmed dot is darker
+            colours.append(tuple(screen.get_at((640, 310)))[:3])
+        assert colours[0] == DOT_RED                           # the red dot, at full red
+        assert colours[1] == (6, 16, 18)                       # gone: only the dark well is left
+        result = CalibrationScreen(("校正", "Calibration"), 2, 5, (("左手用力錄製完成", "Left flex recorded"),))
+        view.draw(app.game.snapshot(), app.input.status(), (), calibration=result)
+        without = pygame.image.tobytes(screen, "RGB")
+        view.draw(app.game.snapshot(), app.input.status(), (),
+                  calibration=replace(result, readings=((("放鬆 RMS", "Rest RMS"), 0.1), (("用力 RMS", "Flex RMS"), 0.79))))
+        assert pygame.image.tobytes(screen, "RGB") != without   # the RMS results are drawn
     finally:
         pygame.font.quit()
 

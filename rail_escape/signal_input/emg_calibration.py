@@ -26,6 +26,13 @@ class EMGStep:
     def seconds(self) -> float:
         return REST_SECONDS if self.kind == "rest" else FLEX_SECONDS
 
+    @property
+    def short(self) -> tuple[str, str]:
+        """短名稱 (中, 英)，例如 ("左手放鬆", "Left rest")。"""
+        zh = ("左手" if self.hand == "left" else "右手") + ("放鬆" if self.kind == "rest" else "用力")
+        en = ("Left" if self.hand == "left" else "Right") + (" rest" if self.kind == "rest" else " flex")
+        return zh, en
+
 
 EMG_STEPS = (
     EMGStep("left", "rest", "請讓「左手」完全放鬆（右手維持實際遊玩的姿勢）",

@@ -40,15 +40,20 @@ class CalibrationScreen:
     progress: float | None = None          # recording progress 0-1
     countdown: float | None = None         # seconds until recording starts
     visual: str = ""                       # "", "eyes_closed", "dot" or "emg"
-    brightness: float = 1.0                # the focus dot's brightness 0-1
+    dot_visible: bool = True               # the focus task's red dot is showing (not vanished)
     bars: tuple[tuple[Text, float], ...] = ()
     bands: tuple[float, ...] = ()
     part: int = 1
     parts: int = 1
+    readings: tuple[tuple[Text, float], ...] = ()   # labelled results shown in large type (EMG RMS)
 
 
 class EMGCalibrationTask:
-    """Four 3 s recordings (left rest, left flex, right rest, right flex), then a live check."""
+    """Four 3 s recordings (left rest, left flex, right rest, right flex), then a live check.
+
+    Each recording ends on a result screen (REVIEW) with its RMS (a flex step
+    also shows that hand's rest RMS): Space continues, R records the step again.
+    """
 
     title: Text = ("肌電校正", "EMG calibration")
     AWAIT, PREPARE, RECORD, REVIEW, VERIFY = "await", "prepare", "record", "review", "verify"
@@ -109,21 +114,31 @@ class EMGCalibrationTask:
     def _finish(self, step):
         channel = self._channel(step)
         value = step_value(step, self._values)
+        self.state, self.message = self.REVIEW, None
         if step.kind == "rest":
             channel.rest = value
-            self._next_step()
             return
         channel.mvc = value
         if weak_contrast(channel.rest, channel.mvc):
-            self.state = self.REVIEW
             self.message = ("用力與放鬆差距太小：請檢查電極接觸或增益", "Flex and rest are too close: check the electrodes or gain")
-        else:
-            self._next_step()
 
     def _next_step(self):
         self.index += 1
         self.state = self.AWAIT if self.index < len(EMG_STEPS) else self.VERIFY
         self.message = None
+
+    def _readings(self, step) -> tuple[tuple[Text, float], ...]:
+        """The RMS just recorded; a flex step also shows that hand's rest for contrast."""
+        channel = self._channel(step)
+        rest = (("放鬆 RMS", "Rest RMS"), float(channel.rest))
+        if step.kind == "rest":
+            return (rest,)
+        return rest, (("用力 RMS", "Flex RMS"), float(channel.mvc))
+
+    def _summary(self) -> Text:
+        left, right = self.reader.left, self.reader.right
+        return (f"RMS　左手 放鬆 {left.rest:.2f} / 用力 {left.mvc:.2f}　·　右手 放鬆 {right.rest:.2f} / 用力 {right.mvc:.2f}",
+                f"RMS   Left rest {left.rest:.2f} / flex {left.mvc:.2f}   ·   Right rest {right.rest:.2f} / flex {right.mvc:.2f}")
 
     def screen(self, now: float) -> CalibrationScreen:
         steps = len(EMG_STEPS) + 1
@@ -133,7 +148,7 @@ class EMGCalibrationTask:
                 ("確認力量", "Check your strength"), steps, steps,
                 (("試著出力：放鬆時接近 0、全力時接近滿格。", "Try it: rest should read near 0 and a full squeeze near full."),
                  ("刻度是武器的力量等級，確認每一級都能達到。", "The marks are the weapon's strength levels; check you can reach each one.")),
-                ("Space  完成", "Space  Done"), (("R  全部重做", "R  Redo all"),),
+                ("Space  完成", "Space  Done"), (("R  全部重做", "R  Redo all"),), self._summary(),
                 visual="emg", bars=bars, bands=self.bands,
             )
         step = self.step
@@ -154,41 +169,45 @@ class EMGCalibrationTask:
         if self.state == self.RECORD:
             progress = (now - self._prepare_at - PREPARE_SECONDS) / step.seconds
             return CalibrationScreen(self.title, number, steps, lines, progress=max(0.0, min(1.0, progress)))
-        return CalibrationScreen(self.title, number, steps, lines, SPACE_CONTINUE,
-                                 (("R  重錄這一步", "R  Redo this step"),), self.message, True)
+        zh, en = step.short                                  # REVIEW: the step's result
+        return CalibrationScreen(self.title, number, steps, ((f"{zh}錄製完成", f"{en} recorded"),), SPACE_CONTINUE,
+                                 (("R  重錄這一步", "R  Redo this step"),), self.message, self.message is not None,
+                                 readings=self._readings(step))
 
 
 def _answered(msg: dict, status: dict | None) -> bool:
     """Whether the EEG program's latest status shows that it acted on ``msg``."""
     if status is None:
         return False
-    state, step = status.get("status"), status.get("step")
+    state, step, stage = status.get("status"), status.get("step"), status.get("stage", 1)
     cmd = msg["cmd"]
-    if cmd == eeg.CMD_RESTART:
-        return state == eeg.WAITING and step == eeg.RELAX
-    if cmd == eeg.CMD_RECORD:                        # still waiting (or reviewing) at that step: not yet
-        return not (state in (eeg.WAITING, eeg.REVIEW) and step == msg.get("step"))
-    if cmd == eeg.CMD_FIT:
-        return state != eeg.REVIEW
+    if cmd == eeg.CMD_RESTART:                       # back at the very first stage
+        return state == eeg.WAITING and step == eeg.RELAX and stage == 1
+    if cmd == eeg.CMD_RECORD:                        # still waiting (or reviewing) at that stage: not yet
+        return not (state in (eeg.WAITING, eeg.REVIEW) and step == msg.get("step") and stage == msg.get("stage"))
+    if cmd == eeg.CMD_ACCEPT:                        # moved on from that stage's review
+        return not (state == eeg.REVIEW and stage == msg.get("stage"))
     return state not in (eeg.WAITING, eeg.REVIEW, eeg.FAILED)   # skip: answered by "done"
 
 
 def _percent(result: DotResult) -> Text:
     rate = round(result.rate * 100)
-    return (f"命中率 {rate}%（{result.hits}/{result.dims}，誤按 {result.false_presses} 次）",
-            f"Hit rate {rate}% ({result.hits}/{result.dims}, {result.false_presses} extra presses)")
+    return (f"命中率 {rate}%（{result.hits}/{result.vanishes}，誤按 {result.false_presses} 次）",
+            f"Hit rate {rate}% ({result.hits}/{result.vanishes}, {result.false_presses} extra presses)")
 
 
 class EEGCalibrationTask:
     """Drives ``realtime_focus.py --game-calibrate`` over the brain source's UDP link.
 
     * Sync: every session (and key C) first sends ``restart`` until the EEG program
-      reports relax/waiting, so a calibration left over from an earlier game
-      window never carries over. Statuses seen before that are ignored.
+      reports relax/waiting at stage 1, so a calibration left over from an earlier
+      game window never carries over. Statuses seen before that are ignored.
+    * Stages: relax, focus, relax, focus (``eeg.SEQUENCE``), each recorded on Space.
     * Relax: eyes closed for the whole recording; a beep (cue) marks its end.
-    * Focus: a still dot dims now and then (``DotTask``); Space within 1 s of each
-      dim. At review the recording is fitted only with a hit rate >= 80%,
-      otherwise the focus step is recorded again. Stroop is not calibrated.
+    * Focus: a red dot vanishes now and then and stays gone until Space brings it
+      back (``DotTask``); Space within 1 s is a hit. At each focus review the stage
+      is accepted only with a hit rate >= 80% (the last one then fits the model),
+      otherwise that focus stage is recorded again. Stroop is not calibrated.
     """
 
     title: Text = ("腦波校正", "EEG calibration")
@@ -241,6 +260,11 @@ class EEGCalibrationTask:
         status = self._status
         return (None, None) if status is None else (status.get("status"), status.get("step"))
 
+    def _stage(self) -> tuple[int, int]:
+        """(stage, stages) of the EEG program's latest status; stage counts from 1."""
+        status = self._status or {}
+        return int(status.get("stage") or 1), int(status.get("stages") or eeg.STAGES)
+
     def confirm(self, now: float):
         if self._legacy:
             self.done = True
@@ -248,13 +272,14 @@ class EEGCalibrationTask:
         if not self._synced:
             return
         state, step = self._state()
+        stage, _ = self._stage()
         if state == eeg.WAITING:
-            self._send(eeg.command(eeg.CMD_RECORD, step), now)
+            self._send(eeg.command(eeg.CMD_RECORD, step, stage), now)
         elif state == eeg.RECORDING and step == eeg.FOCUS and self._dot is not None:
-            self._dot.press(now)                          # Space is the response to a dim
+            self._dot.press(now)                          # Space answers a vanish (or is a false press)
         elif state == eeg.REVIEW and self._result is not None and not self._result.passed:
             self._dot, self._result = None, None
-            self._send(eeg.command(eeg.CMD_RECORD, eeg.FOCUS), now)
+            self._send(eeg.command(eeg.CMD_RECORD, eeg.FOCUS, stage), now)
         elif state == eeg.FAILED:
             self._send(eeg.command(eeg.CMD_RESTART), now)
 
@@ -314,7 +339,7 @@ class EEGCalibrationTask:
             self._result = self._dot.result(now) if self._dot is not None else DotResult(0, 0, 0, 0)
             self._dot = None
             if self._result.passed:
-                self._send(eeg.command(eeg.CMD_FIT), now)
+                self._send(eeg.command(eeg.CMD_ACCEPT, stage=self._stage()[0]), now)
 
     def _awaiting(self, cmd: str) -> bool:
         return self._sent is not None and self._sent[0]["cmd"] == cmd
@@ -322,8 +347,10 @@ class EEGCalibrationTask:
     def screen(self, now: float) -> CalibrationScreen:
         status = self._status
         title = self.title
+        stage, stages = self._stage()
         if self._done_floor is not None:
-            return CalibrationScreen(title, 2, 2, (("腦波暖機中，第一筆判斷約需 5 秒…", "Warming up: the first reading takes about 5 s…"),))
+            return CalibrationScreen(title, stages, stages,
+                                     (("腦波暖機中，第一筆判斷約需 5 秒…", "Warming up: the first reading takes about 5 s…"),))
         if self._legacy:
             return CalibrationScreen(
                 title, 1, 1,
@@ -334,61 +361,66 @@ class EEGCalibrationTask:
         if not self.receiver.connected or (status is None and self._sent is None):
             command = f"realtime_focus.py … --game-calibrate --udp 127.0.0.1:{self.port}"
             return CalibrationScreen(
-                title, 1, 2,
+                title, 1, eeg.STAGES,
                 (("等待腦波程式…請在另一個終端機執行：", "Waiting for the EEG program. Run this in another terminal:"),
                  (command, command)),
                 message=("尚未收到腦波資料", "No EEG data yet"), warning=True,
             )
         if not self._synced:
-            return CalibrationScreen(title, 1, 2, (("與腦波程式同步中…", "Syncing with the EEG program…"),))
+            return CalibrationScreen(title, 1, eeg.STAGES, (("與腦波程式同步中…", "Syncing with the EEG program…"),))
         state, step = self._state()
         total = float(status.get("total") or 0.0)
         done = float(status.get("done") or 0.0)
         focus = step == eeg.FOCUS
-        number = 2 if focus else 1
         skip = ("S  略過（使用群體模型）", "S  Skip (use the general model)")
-        redo = ("R  從放鬆重錄", "R  Redo from relax")
+        redo = ("R  從第 1 段重錄", "R  Start over from stage 1")
+        zh, en = f"第 {stage}/{stages} 段　", f"Stage {stage}/{stages} · "
         if focus:
             visual = "dot"
-            instruction = ("專注：盯著亮點，它每暗一次，就在 1 秒內按 Space。", "Focus: watch the dot; each time it dims, press Space within 1 s.")
+            instruction = (f"{zh}專注：盯著紅點，紅點一消失就按 Space（1 秒內算命中），按下後紅點會回來。",
+                           f"{en}Focus: watch the red dot; when it vanishes, press Space (within 1 s) to bring it back.")
         else:
             visual = "eyes_closed"
-            instruction = ("放鬆：閉上眼睛、保持不動，聽到「嗶」一聲再睜開。", "Relax: close your eyes and stay still; open them at the beep.")
-        brightness = self._dot.brightness(now) if self._dot is not None else 1.0
+            instruction = (f"{zh}放鬆：閉上眼睛、保持不動，聽到「嗶」一聲再睜開。",
+                           f"{en}Relax: close your eyes and stay still; open them at the beep.")
+        dot_visible = self._dot.visible(now) if self._dot is not None else True
         if state == eeg.WAITING:
             waiting = self._sent is not None
             detail = ((f"按 Space 後閉上眼睛，錄 {total:g} 秒。", f"Press Space, then close your eyes for {total:g} s.")
                       if not focus else
-                      (f"按 Space 開始錄 {total:g} 秒；亮點會暗好幾次，不會再變亮。",
-                       f"Press Space to record {total:g} s; the dot dims several times and never brightens."))
-            hints = ((redo,) if focus else ()) + (skip,)
-            return CalibrationScreen(title, number, 2, (instruction, detail), None if waiting else SPACE_START, hints,
+                      (f"按 Space 開始錄 {total:g} 秒；紅點會消失好幾次。",
+                       f"Press Space to record {total:g} s; the dot vanishes several times."))
+            hints = ((redo,) if stage > 1 else ()) + (skip,)
+            return CalibrationScreen(title, stage, stages, (instruction, detail), None if waiting else SPACE_START, hints,
                                      ("開始中…", "Starting…") if waiting else None, visual=visual)
         if state == eeg.RECORDING:
             progress = done / total if total else 0.0
-            return CalibrationScreen(title, number, 2, (instruction,), progress=min(1.0, progress),
-                                     visual=visual, brightness=brightness)
+            return CalibrationScreen(title, stage, stages, (instruction,), progress=min(1.0, progress),
+                                     visual=visual, dot_visible=dot_visible)
         if state == eeg.REVIEW:
             result = self._result
             if self._awaiting(eeg.CMD_RECORD):            # retest requested; the program has not started yet
-                return CalibrationScreen(title, 2, 2, (instruction,), message=("開始中…", "Starting…"), visual="dot")
+                return CalibrationScreen(title, stage, stages, (instruction,), message=("開始中…", "Starting…"), visual="dot")
             if result is None or result.passed:
-                lines = ((_percent(result),) if result is not None else ()) + (("建立個人模型中…", "Building your personal model…"),)
-                return CalibrationScreen(title, 2, 2, lines)
+                after = (("建立個人模型中…", "Building your personal model…") if stage >= stages else
+                         ("進入下一段…", "On to the next stage…"))
+                lines = ((_percent(result),) if result is not None else ()) + (after,)
+                return CalibrationScreen(title, stage, stages, lines)
             target = round(PASS_RATE * 100)
             return CalibrationScreen(
-                title, 2, 2, (_percent(result), (f"命中率需達 {target}%，請再測一次專注。", f"You need {target}%: record the focus step again.")),
+                title, stage, stages,
+                (_percent(result), (f"命中率需達 {target}%，請再測一次這段專注。", f"You need {target}%: record this focus stage again.")),
                 ("Space  重測專注", "Space  Retest focus"), (redo, skip),
                 (f"命中率低於 {target}%", f"Hit rate below {target}%"), True, visual="dot",
             )
         if state == eeg.FITTING:
             lines = ((_percent(self._result),) if self._result is not None else ()) + (("建立個人模型中…", "Building your personal model…"),)
-            return CalibrationScreen(title, 2, 2, lines)
+            return CalibrationScreen(title, stages, stages, lines)
         if state == eeg.FAILED:
             reason = status.get("message") or ""
-            return CalibrationScreen(title, number, 2, (("校正失敗，請重新錄製。", "Calibration failed; please record again."),),
+            return CalibrationScreen(title, stage, stages, (("校正失敗，請重新錄製。", "Calibration failed; please record again."),),
                                      ("Space  重新校正", "Space  Recalibrate"), (skip,), (reason, reason), True)
-        return CalibrationScreen(title, 2, 2, (("校正完成。", "Calibration finished."),))
+        return CalibrationScreen(title, stages, stages, (("校正完成。", "Calibration finished."),))
 
 
 class CalibrationFlow:

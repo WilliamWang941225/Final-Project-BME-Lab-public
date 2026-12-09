@@ -1,86 +1,81 @@
-"""Focus calibration task: watch a still bright dot and press Space each time it dims.
+"""Focus calibration task: watch a red dot and press Space each time it vanishes.
 
-During the focus recording the dot dims ``DIM_STEPS`` times at random moments
-and never brightens again. A press within ``RESPONSE_WINDOW`` seconds of a dim
-is a hit; any other press is a false press. The recording is kept only when
-hits / (dims + false presses) reaches ``PASS_RATE``; otherwise the focus step
-is recorded again. Pure logic: no pygame.
+During a focus recording the dot vanishes instantly at random moments (at most
+``VANISHES`` times) and stays gone until Space is pressed; the press brings the
+same red dot back. A press within ``RESPONSE_WINDOW`` seconds of the vanish is
+a hit, a later one a miss, and a press while the dot is showing a false press.
+The next vanish comes a random ``GAP`` after the dot is back (or after the
+start), never in the last ``TAIL`` seconds. The recording is kept only when
+hits / (vanishes + false presses) reaches ``PASS_RATE``; otherwise the focus
+stage is recorded again. Pure logic: no pygame.
 """
 
 from dataclasses import dataclass
 from random import Random
 
-DIM_STEPS = 6
-RESPONSE_WINDOW = 1.0     # seconds after a dim in which a press is a hit
+VANISHES = 6              # at most this many vanishes per recording
+RESPONSE_WINDOW = 1.0     # seconds after a vanish in which a press is a hit
 PASS_RATE = 0.8
-LEAD = 1.5                # no dim during the first / last LEAD seconds of the recording
-MIN_GAP = 2.0             # seconds between two dims; >= RESPONSE_WINDOW so response windows never overlap
-DIM_STEP = 0.11           # brightness lost at each dim: 1.0 -> 0.34 after six dims
-
-
-def schedule(duration: float, rng: Random, steps: int = DIM_STEPS) -> tuple[float, ...]:
-    """Dim times (seconds after the start): one random moment in each of ``steps`` equal slots.
-
-    Jitter inside a slot is limited so neighbouring dims stay at least MIN_GAP apart.
-    A recording too short for ``steps`` such dims gets fewer.
-    """
-    span = duration - 2 * LEAD
-    steps = min(steps, int(span // MIN_GAP))
-    if steps <= 0:
-        return ()
-    slot = span / steps
-    jitter = max(0.0, slot - MIN_GAP)
-    return tuple(LEAD + i * slot + rng.uniform(0.0, jitter) for i in range(steps))
+GAP = (1.5, 3.0)          # seconds the dot shows before it vanishes (random in this range)
+TAIL = 1.5                # no vanish during the last TAIL seconds; >= RESPONSE_WINDOW
 
 
 @dataclass(frozen=True, slots=True)
 class DotResult:
     hits: int
-    misses: int
+    misses: int               # answered late, or still hidden when the recording ended
     false_presses: int
-    dims: int                 # dims shown before the recording ended
+    vanishes: int             # vanishes shown before the recording ended
 
     @property
     def rate(self) -> float:
-        total = self.dims + self.false_presses
+        total = self.vanishes + self.false_presses
         return self.hits / total if total else 0.0
 
     @property
     def passed(self) -> bool:
-        return self.dims > 0 and self.rate >= PASS_RATE
+        return self.vanishes > 0 and self.rate >= PASS_RATE
 
 
 class DotTask:
-    """One focus recording's dot: its dim schedule, brightness and the player's presses."""
+    """One focus recording's dot: when it vanishes, whether it is showing, and the player's presses."""
 
-    def __init__(self, start: float, duration: float, rng: Random | None = None, *, steps: int = DIM_STEPS):
+    def __init__(self, start: float, duration: float, rng: Random | None = None, *, count: int = VANISHES):
         self.start = start
         self.duration = duration
-        self.onsets = schedule(duration, rng or Random(), steps)
-        self._hit = [False] * len(self.onsets)
+        self.count = count
+        self._rng = rng or Random()
+        self.answered: list[tuple[float, float]] = []   # (vanish, press) in seconds after the start
         self.false_presses = 0
+        self.next_onset: float | None = self._schedule(0.0)
 
-    def dims_before(self, now: float) -> int:
-        elapsed = now - self.start
-        return sum(onset <= elapsed for onset in self.onsets)
+    def _schedule(self, after: float) -> float | None:
+        """The next vanish, a random GAP after ``after``; None when no more fit in the recording."""
+        if len(self.answered) >= self.count:
+            return None
+        onset = after + self._rng.uniform(*GAP)
+        return onset if onset <= self.duration - TAIL else None
 
-    def brightness(self, now: float) -> float:
-        """1.0 at the start; one DIM_STEP lower after each dim, never brighter again."""
-        return 1.0 - DIM_STEP * self.dims_before(now)
+    def hidden(self, now: float) -> bool:
+        return self.next_onset is not None and now - self.start >= self.next_onset
+
+    def visible(self, now: float) -> bool:
+        return not self.hidden(now)
 
     def press(self, now: float) -> bool:
-        """Record a Space press. True for a hit, False for a false press."""
+        """Record a Space press. True for a hit; a late answer or a press on a showing dot is False."""
+        if not self.hidden(now):
+            self.false_presses += 1
+            return False
         elapsed = now - self.start
-        for i, onset in enumerate(self.onsets):
-            if not self._hit[i] and onset <= elapsed <= onset + RESPONSE_WINDOW:
-                self._hit[i] = True
-                return True
-        self.false_presses += 1
-        return False
+        onset = self.next_onset
+        self.answered.append((onset, elapsed))
+        self.next_onset = self._schedule(elapsed)      # the dot is back; schedule the next vanish
+        return elapsed - onset <= RESPONSE_WINDOW
 
     def result(self, now: float) -> DotResult:
-        """Score the dims shown before ``now`` (the recording may end before the last one)."""
-        elapsed = now - self.start
-        shown = [hit for onset, hit in zip(self.onsets, self._hit) if onset <= elapsed]
-        hits = sum(shown)
-        return DotResult(hits, len(shown) - hits, self.false_presses, len(shown))
+        """Score the recording at ``now``; a vanish still unanswered then counts as a miss."""
+        hits = sum(press - onset <= RESPONSE_WINDOW for onset, press in self.answered)
+        pending = int(self.hidden(now))
+        vanishes = len(self.answered) + pending
+        return DotResult(hits, vanishes - hits, self.false_presses, vanishes)
