@@ -15,3 +15,12 @@ artifacts/
 
 # EEG training data: recordings of real people, never commit
 bci_dataset*/
+
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.xdv
