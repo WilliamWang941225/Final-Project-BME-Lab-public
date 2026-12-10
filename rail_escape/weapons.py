@@ -13,7 +13,8 @@ Both hands share press confirmation, arming and cooldown (``_HandMachine``):
 
 ``StagedWeapon`` is the right hand: hold time picks nothing / cone / circle and
 the mean strength picks the radius. ``LeftHandAbility`` is the left hand: the
-fog selects shield or boost before each charge starts.
+fog selects shield or boost before each charge starts. ``StartGrip`` is the
+two-hand squeeze that starts or resumes the game, measured like a weapon hold.
 """
 
 from collections import deque
@@ -309,3 +310,84 @@ class LeftHandAbility(_HandMachine):
             self.phase, kind, locked, self.charge_progress, UTILITY_WEAPONS[kind].min_charge,
             self.cooldown_remaining, self.cooldown_total, remaining, total, self.armed,
         )
+
+
+class StartGrip:
+    """Both hands squeezed at the weapon's top strength level start or resume the game.
+
+    The grip is measured the way a weapon hold is, not sample by sample: real
+    EMG jitters around a full squeeze (its top is the calibration's 95th
+    percentile), so single samples below the top level are normal.
+
+    * A hold starts when both hands reach ``force_on`` and ends when either
+      drops below ``force_off`` or a sample gap occurs.
+    * Each hand's strength is its time-weighted mean over the last
+      ``grip_start_time`` seconds of the hold; the weaker hand must reach
+      ``grip_start_strength``.
+    * After ``reset()`` (restart, pause, start) a hold only starts once a hand
+      has been seen at rest, so a squeeze held through a pause never resumes.
+    """
+
+    _TOLERANCE = 1e-9
+
+    def __init__(self, config: GameConfig):
+        self.config = config
+        self.reset()
+
+    def reset(self):
+        self._armed = False
+        self._end_hold()
+
+    def _end_hold(self):
+        self._start: float | None = None
+        self._last: tuple[float, float, float] | None = None   # (timestamp, left, right)
+        # Segments (t0, t1, left, right) covering the last grip_start_time seconds of the hold.
+        self._segments: deque[tuple[float, float, float, float]] = deque()
+
+    def apply_sample(self, timestamp: float, left: float, right: float, *, gap: bool):
+        config = self.config
+        if min(left, right) < config.force_off:
+            self._armed = True                       # a hand at rest: the next squeeze is a fresh grip
+            self._end_hold()
+            return
+        if gap:
+            self._end_hold()
+        if self._start is None:
+            if self._armed and min(left, right) >= config.force_on:
+                self._start, self._last = timestamp, (timestamp, left, right)
+            return
+        t0, held_left, held_right = self._last
+        if timestamp > t0:
+            self._segments.append((t0, timestamp, held_left, held_right))
+            window_start = timestamp - config.grip_start_time
+            while self._segments and self._segments[0][1] <= window_start:
+                self._segments.popleft()
+        self._last = (timestamp, left, right)
+
+    def _held(self) -> float:
+        return 0.0 if self._start is None else self._last[0] - self._start
+
+    def _weaker_mean(self) -> float | None:
+        """The weaker hand's time-weighted mean over the trailing window of the hold."""
+        held = self._held()
+        if held <= 0:
+            return None
+        span = min(held, self.config.grip_start_time)
+        window_start = self._last[0] - span
+        left = right = 0.0
+        for t0, t1, held_left, held_right in self._segments:
+            width = t1 - max(t0, window_start)
+            left += held_left * width
+            right += held_right * width
+        return min(left, right) / span
+
+    @property
+    def progress(self) -> float:
+        """0-1: hold time towards ``grip_start_time`` times strength towards the top level; 1 starts."""
+        mean = self._weaker_mean()
+        if mean is None:
+            return 0.0
+        config = self.config
+        time_part = min(1.0, self._held() / config.grip_start_time + self._TOLERANCE)
+        strength_part = min(1.0, mean / config.grip_start_strength + self._TOLERANCE)
+        return time_part * strength_part

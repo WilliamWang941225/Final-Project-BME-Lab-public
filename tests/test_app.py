@@ -87,7 +87,7 @@ def test_holding_f_and_j_starts_the_game_only_at_the_top_strength_level(app):
     pump(app, press(pygame.K_f), press(pygame.K_j))
     hold(app, 90)
     assert app.game.snapshot().phase is GamePhase.WAITING
-    assert app.game.snapshot().start_grip == 0
+    assert app.game.snapshot().start_grip == pytest.approx(0.65 / 0.70)     # the bar stops short of full
     pump(app, release(pygame.K_f), release(pygame.K_j), *tap(pygame.K_e))   # back to 75%
     pump(app, press(pygame.K_f), press(pygame.K_j))
     hold(app, 62)

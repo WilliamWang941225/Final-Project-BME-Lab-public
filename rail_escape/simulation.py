@@ -51,7 +51,7 @@ from .model import (
     resolve_fog,
     running_fog_delta,
 )
-from .weapons import LeftHandAbility, StagedWeapon
+from .weapons import LeftHandAbility, StagedWeapon, StartGrip
 
 
 ATTACK_SLOW_DELAY = 0.15
@@ -76,7 +76,7 @@ class GameSimulation:
         """Reset the course and seed, keeping the input clock monotonic."""
         self._phase = GamePhase.WAITING
         self._neutral_since_suspend = False
-        self._reset_grip()
+        self._grip = StartGrip(self.config)
         self._brain = BrainState.FOCUS
         self._cart_s = self.config.cart_initial_s
         self._monster_s = self.config.monster_initial_s
@@ -134,46 +134,27 @@ class GameSimulation:
         if not self._neutral_since_suspend:
             return False
         self._phase = GamePhase.RUNNING
-        self._reset_grip()
+        self._grip.reset()
         self._left.accept_neutral(self._last_input.left_strength)
         self._right.accept_neutral(self._last_input.right_strength)
         return True
 
     # ---- two-hand grip: start or resume without Space ------------------------
-    def _reset_grip(self):
-        # A grip only counts after a hand was seen below the top level, so a
-        # squeeze held through a pause or a restart never starts the game.
-        self._grip_armed = False
-        self._grip_since: float | None = None
-
-    def _track_grip(self, timestamp: float, strengths: tuple[float, float], previous: InputFrame | None):
-        if min(strengths) < self.config.grip_start_strength:
-            self._grip_armed = True
-            self._grip_since = None
-        elif self._grip_armed and (
-            self._grip_since is None or previous is None
-            or timestamp - previous.timestamp_s > self.config.max_sample_gap
-        ):
-            self._grip_since = timestamp
-
     @property
     def grip_progress(self) -> float:
         """0-1 progress of the both-hands grip at the top strength level (waiting or paused)."""
-        if self._grip_since is None or self._last_input is None:
-            return 0.0
-        held = self._last_input.timestamp_s - self._grip_since
-        return min(1.0, held / self.config.grip_start_time)
+        return self._grip.progress
 
     def grip_start(self) -> bool:
-        """Start or resume once both hands held the top level for ``grip_start_time``.
+        """Start or resume once both hands held the top level for ``grip_start_time`` (see ``StartGrip``).
 
         Unlike Space, the hands are not armed here: each arms when it is next
         seen at rest, so the starting squeeze never charges an attack.
         """
-        if self._phase not in (GamePhase.WAITING, GamePhase.PAUSED) or self.grip_progress < 1.0:
+        if self._phase not in (GamePhase.WAITING, GamePhase.PAUSED) or self._grip.progress < 1.0:
             return False
         self._phase = GamePhase.RUNNING
-        self._reset_grip()
+        self._grip.reset()
         return True
 
     def pause(self) -> bool:
@@ -181,7 +162,7 @@ class GameSimulation:
             return False
         self._phase = GamePhase.PAUSED
         self._neutral_since_suspend = False
-        self._reset_grip()
+        self._grip.reset()
         for hand in self._hands:
             hand.interrupt(discard_attack=True)
         return True
@@ -209,7 +190,8 @@ class GameSimulation:
         self._brain = frame.brain
         if self._phase is not GamePhase.RUNNING:
             self._neutral_since_suspend = all(strength < self.config.force_off for strength in strengths)
-            self._track_grip(timestamp, strengths, previous)
+            gap = previous is not None and timestamp > previous.timestamp_s + self.config.max_sample_gap
+            self._grip.apply_sample(timestamp, *strengths, gap=gap)
             return True
 
         if previous is not None and timestamp > previous.timestamp_s + self.config.max_sample_gap:

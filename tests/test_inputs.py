@@ -150,6 +150,15 @@ def test_squeezing_both_hands_to_the_top_level_starts_the_run(app, emg):
     assert app.game.snapshot().right.armed and app.game.snapshot().stats.shots == 0
 
 
+def test_a_jittery_full_squeeze_starts_the_run(app, emg):
+    # Hardware levels jump around a full squeeze; a single sample below the top level must not cancel it.
+    hold(app, 2)
+    for frame in range(75):
+        emg.left, emg.right = (0.95, 0.55) if frame % 2 else (0.55, 0.95)
+        pump(app)
+    assert app.game.snapshot().phase is GamePhase.RUNNING
+
+
 def test_squeezing_both_hands_resumes_after_a_pause(app, emg):
     pump(app, *tap(pygame.K_SPACE))
     emg.left = emg.right = 0.9

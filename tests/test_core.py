@@ -349,19 +349,55 @@ def test_both_hands_held_at_the_top_level_for_the_grip_time_start_the_game():
     assert not game.grip_start()
 
 
-def test_grip_needs_both_hands_at_the_top_level():
+def jitter(game, start, end, high=0.95, low=0.55, step=1 / 60):
+    """Real EMG around a full squeeze: every other sample dips below the top level (means 0.75)."""
+    t, i = start, 0
+    while t <= end + 1e-9:
+        left, right = (high, low) if i % 2 else (low, high)
+        assert sample(game, t, left=left, right=right)
+        t, i = round(t + step, 10), i + 1
+
+
+def test_a_jittery_full_squeeze_starts_the_game():
+    # Each hand's mean over the hold is at the top level even though no two samples in a row are.
     game = waiting()
     sample(game, 0)
-    hold(game, 0.05, 2.0, left=0.65, right=1)
+    jitter(game, 0.05, 0.9)
+    assert 0.8 < game.snapshot().start_grip < 1
+    assert not game.grip_start()
+    jitter(game, 0.9 + 1 / 60, 1.1)
+    assert game.grip_start()
+    assert game.snapshot().phase is GamePhase.RUNNING
+
+
+def test_a_squeeze_that_dips_while_held_through_a_pause_does_not_resume():
+    game = waiting()
+    sample(game, 0)
+    assert game.start()
+    hold(game, 0.05, 0.5, left=0.9, right=0.9)
+    assert game.pause()
+    hold(game, 0.55, 1.0, left=0.9, right=0.9)
+    sample(game, 1.05, left=0.5, right=0.9)             # EMG jitter below the top level is not a release
+    hold(game, 1.1, 3.0, left=0.9, right=0.9)
     assert game.snapshot().start_grip == 0.0
+    assert not game.grip_start()
+    assert game.snapshot().phase is GamePhase.PAUSED
+
+
+@pytest.mark.parametrize("left, right", [(0.65, 1), (0.5, 0.5)])
+def test_a_grip_below_the_top_level_fills_part_of_the_bar_but_never_starts(left, right):
+    game = waiting()
+    sample(game, 0)
+    hold(game, 0.05, 3.0, left=left, right=right)
+    assert game.snapshot().start_grip == pytest.approx(min(left, right) / GRIP)
     assert not game.grip_start()
 
 
-def test_dropping_a_hand_or_a_sample_gap_restarts_the_grip():
+def test_releasing_a_hand_or_a_sample_gap_restarts_the_grip():
     game = waiting()
     sample(game, 0)
     hold(game, 0.05, 0.8, left=0.9, right=0.9)
-    sample(game, 0.85, left=0.5, right=0.9)            # one hand slips below the top level
+    sample(game, 0.85, left=0.05, right=0.9)           # the left hand lets go (below force_off)
     assert game.snapshot().start_grip == 0.0
     hold(game, 0.9, 1.5, left=0.9, right=0.9)
     assert game.snapshot().start_grip == pytest.approx(0.6)
