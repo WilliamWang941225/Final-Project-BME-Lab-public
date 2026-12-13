@@ -52,8 +52,8 @@ class CombinedInput:
         return InputStatus(self.force.status(), self.brain.status(), self.focused)
 
     @property
-    def neutral(self) -> bool:
-        return self.status().neutral
+    def ready(self) -> bool:
+        return self.status().ready
 
     @property
     def connected(self) -> bool:

@@ -75,7 +75,7 @@ class GameSimulation:
     def restart(self):
         """Reset the course and seed, keeping the input clock monotonic."""
         self._phase = GamePhase.WAITING
-        self._neutral_since_suspend = False
+        self._sampled_since_suspend = False
         self._grip = StartGrip(self.config)
         self._brain = BrainState.FOCUS
         self._cart_s = self.config.cart_initial_s
@@ -131,12 +131,19 @@ class GameSimulation:
         return self._enter_running()
 
     def _enter_running(self) -> bool:
-        if not self._neutral_since_suspend:
-            return False
+        """Run now, whatever the hands are doing.
+
+        A hand seen at rest in a sample since the restart or pause arms at
+        once. A hand still squeezed (or not sampled since) arms when it is next
+        seen at rest, so a squeeze held through the start never charges.
+        """
         self._phase = GamePhase.RUNNING
         self._grip.reset()
-        self._left.accept_neutral(self._last_input.left_strength)
-        self._right.accept_neutral(self._last_input.right_strength)
+        if self._sampled_since_suspend:
+            strengths = self._last_input.left_strength, self._last_input.right_strength
+            for hand, strength in zip(self._hands, strengths):
+                if strength < self.config.force_off:
+                    hand.accept_neutral(strength)
         return True
 
     # ---- two-hand grip: start or resume without Space ------------------------
@@ -148,20 +155,19 @@ class GameSimulation:
     def grip_start(self) -> bool:
         """Start or resume once both hands held the top level for ``grip_start_time`` (see ``StartGrip``).
 
-        Unlike Space, the hands are not armed here: each arms when it is next
-        seen at rest, so the starting squeeze never charges an attack.
+        A finished grip ends on a sample with both hands squeezed, so neither
+        hand arms yet: each arms when it is next seen at rest, and the starting
+        squeeze never charges an attack.
         """
         if self._phase not in (GamePhase.WAITING, GamePhase.PAUSED) or self._grip.progress < 1.0:
             return False
-        self._phase = GamePhase.RUNNING
-        self._grip.reset()
-        return True
+        return self._enter_running()
 
     def pause(self) -> bool:
         if self._phase is not GamePhase.RUNNING:
             return False
         self._phase = GamePhase.PAUSED
-        self._neutral_since_suspend = False
+        self._sampled_since_suspend = False
         self._grip.reset()
         for hand in self._hands:
             hand.interrupt(discard_attack=True)
@@ -189,7 +195,7 @@ class GameSimulation:
         self._last_input = frame
         self._brain = frame.brain
         if self._phase is not GamePhase.RUNNING:
-            self._neutral_since_suspend = all(strength < self.config.force_off for strength in strengths)
+            self._sampled_since_suspend = True
             gap = previous is not None and timestamp > previous.timestamp_s + self.config.max_sample_gap
             self._grip.apply_sample(timestamp, *strengths, gap=gap)
             return True

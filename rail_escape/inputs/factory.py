@@ -30,11 +30,9 @@ def create_brain_source(spec: str = "keyboard") -> BrainSource:
     return StroopOverrideBrain(source)
 
 
-def create_force_source(spec: str = "keyboard", *, rest_threshold: float) -> ForceSource:
+def create_force_source(spec: str = "keyboard") -> ForceSource:
     """``keyboard`` for F/J mock input, otherwise a serial port such as ``COM5``.
 
-    ``rest_threshold`` is the game's ``force_off``; hardware sources use it to
-    decide when the player is at rest (``ForceStatus.release_required``).
     Serial EMG lives in ``rail_escape/inputs/emg_serial.py`` and needs
     ``requirements-hardware.txt``.
     """
@@ -47,7 +45,7 @@ def create_force_source(spec: str = "keyboard", *, rest_threshold: float) -> For
         raise InputSourceError(
             f"EMG 輸入缺少套件 {exc.name}，請執行 pip install -r requirements-hardware.txt") from exc
     try:
-        return EMGSerialForce(spec, rest_threshold=rest_threshold)
+        return EMGSerialForce(spec)
     except InputSourceError:
         raise
     except (OSError, RuntimeError) as exc:   # serial.SerialException is an OSError

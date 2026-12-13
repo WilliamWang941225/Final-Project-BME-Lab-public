@@ -173,10 +173,6 @@ class KeyboardForce:
     def right_force(self) -> float:
         return self._force_pct[pygame.K_j] / 100
 
-    @property
-    def release_required(self) -> bool:
-        return bool(self._must_release or self._held.intersection(WEAPON_KEYS))
-
     def handle_event(self, event: pygame.event.Event, *, focus_lost: bool) -> bool:
         if not (_key_event(event, WEAPON_KEYS) or _key_event(event, FORCE_KEYS)):
             return False
@@ -208,7 +204,7 @@ class KeyboardForce:
         )
 
     def status(self) -> ForceStatus:
-        return ForceStatus(KEYBOARD, self.left_force, self.right_force, self.release_required)
+        return ForceStatus(KEYBOARD, self.left_force, self.right_force)
 
     def suspend(self):
         self._must_release.update(self._held.intersection(WEAPON_KEYS))

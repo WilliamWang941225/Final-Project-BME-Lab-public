@@ -16,8 +16,6 @@ from rail_escape.app import GameApp  # noqa: E402
 from rail_escape.inputs import InputSourceError  # noqa: E402
 from rail_escape.inputs.emg_serial import EMGSerialForce  # noqa: E402
 
-REST = GameConfig().force_off
-
 
 class FakeReader:
     """Stands in for EMGReader: live levels, a connection flag and close()."""
@@ -34,7 +32,7 @@ class FakeReader:
 
 
 def make(reader=None, **kwargs):
-    return EMGSerialForce("COM5", rest_threshold=REST, reader=reader or FakeReader(), **kwargs)
+    return EMGSerialForce("COM5", reader=reader or FakeReader(), **kwargs)
 
 
 def test_reports_clamped_live_levels():
@@ -55,11 +53,6 @@ def test_stale_reader_gives_no_sample_and_disconnected_status():
     status = source.status()
     assert not status.source.connected
     assert (status.left, status.right) == (0.0, 0.0)
-
-
-@pytest.mark.parametrize("level, required", [(0.0, False), (REST * 0.9, False), (REST, True), (0.6, True)])
-def test_release_required_follows_rest_threshold(level, required):
-    assert make(FakeReader(right=level)).status().release_required is required
 
 
 def test_passes_staleness_window_to_reader_and_closes_it():

@@ -292,33 +292,39 @@ def test_gap_cancels_even_a_circle_and_requires_neutral():
     assert game.snapshot().right.armed
 
 
-def test_waiting_pause_and_restart_require_fresh_neutral():
+def test_start_and_resume_do_not_wait_for_rest_but_a_squeezed_hand_arms_only_once_relaxed():
     game = GameSimulation(GameConfig(spawn_interval=None))
-    assert not game.start()
     sample(game, 0, right=0.8)
-    assert not game.start()
-    sample(game, 0.1)
-    assert game.start()
-    for t in (0.2, 0.26, 0.4, 0.6, 0.8):
+    assert game.start()                                 # Space no longer waits for the hands to relax
+    state = game.snapshot()
+    assert state.left.armed and not state.right.armed
+    hold(game, 0.05, 0.6, right=0.8)                    # the squeeze held through the start never charges
+    state = game.snapshot()
+    assert state.right.phase is WeaponPhase.IDLE and not state.right.armed
+    sample(game, 0.65)
+    assert game.snapshot().right.armed
+    for t in (0.7, 0.76, 0.9, 1.1, 1.3):
         sample(game, t, right=1)
     assert game.snapshot().right.stage is AttackStage.CONE
     assert game.pause()
     assert game.snapshot().right.phase is WeaponPhase.IDLE
     assert not game.snapshot().right.armed
     assert game.step(1) == ()
-    assert not game.resume()
-    sample(game, 0.9, right=1)
-    assert not game.resume()
-    sample(game, 0.95)
+    sample(game, 1.4, right=1)                          # still squeezing
     assert game.resume()
-    assert game.snapshot().right.armed
+    state = game.snapshot()
+    assert state.phase is GamePhase.RUNNING
+    assert state.left.armed and not state.right.armed
     game.restart()
     assert game.snapshot().phase is GamePhase.WAITING
-    assert not sample(game, 0.95)
-    assert not game.start()
-    sample(game, 1.0)
-    assert game.start()
-    assert game.snapshot().stats.shots == 0
+    assert not sample(game, 1.4)                        # input time never rewinds
+    assert game.start()                                 # no sample since the restart: neither hand arms yet
+    state = game.snapshot()
+    assert not state.left.armed and not state.right.armed
+    sample(game, 1.5)
+    state = game.snapshot()
+    assert state.left.armed and state.right.armed
+    assert state.stats.shots == 0
 
 
 # ---- two-hand grip: start or resume without Space ------------------------------
