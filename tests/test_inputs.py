@@ -20,8 +20,7 @@ from rail_escape.inputs.keyboard import KeyboardBrain, KeyboardCommands, Keyboar
 class FakeEMG(SignalSourceBase):
     """Stands in for a serial EMG receiver: live levels and a connection flag."""
 
-    def __init__(self, rest_threshold=GameConfig().force_off):
-        self.rest_threshold = rest_threshold
+    def __init__(self):
         self.left = self.right = 0.0
         self.connected = True
         self.closed = False
@@ -30,8 +29,7 @@ class FakeEMG(SignalSourceBase):
         return (self.left, self.right) if self.connected else None
 
     def status(self):
-        return ForceStatus(SourceStatus("Fake EMG", keyboard=False, connected=self.connected),
-                           self.left, self.right, max(self.left, self.right) >= self.rest_threshold)
+        return ForceStatus(SourceStatus("Fake EMG", keyboard=False, connected=self.connected), self.left, self.right)
 
     def close(self):
         self.closed = True
@@ -108,7 +106,7 @@ def test_left_hand_uses_fog_accumulated_during_preparation(app, emg):
     assert app.game.snapshot().left.locked
 
 
-def test_signal_loss_pauses_and_resume_needs_reconnection_and_rest(app, emg):
+def test_signal_loss_pauses_and_resume_needs_reconnection(app, emg):
     pump(app, *tap(pygame.K_SPACE))
     emg.right = 0.75
     hold(app, 20)
@@ -122,11 +120,15 @@ def test_signal_loss_pauses_and_resume_needs_reconnection_and_rest(app, emg):
     pump(app, *tap(pygame.K_SPACE))
     assert app.game.snapshot() == frozen
     emg.connected = True
-    pump(app, *tap(pygame.K_SPACE))  # still flexed
-    assert app.game.snapshot() == frozen
-    emg.right = 0.0
-    pump(app, *tap(pygame.K_SPACE))
+    pump(app, *tap(pygame.K_SPACE))  # still flexed: Space resumes anyway
     assert app.game.snapshot().phase is GamePhase.RUNNING
+    assert not app.game.snapshot().right.armed
+    hold(app, 60)                    # the squeeze from before the loss never charges
+    state = app.game.snapshot()
+    assert state.right.phase is WeaponPhase.IDLE and not state.right.armed
+    emg.right = 0.0
+    hold(app, 2)
+    assert app.game.snapshot().right.armed
     assert app.game.snapshot().stats.shots == 0
 
 
@@ -188,7 +190,7 @@ def test_disconnected_source_cannot_start_a_run(app, emg):
     emg.connected = False
     pump(app, *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.WAITING
-    assert not app.input.status().neutral
+    assert not app.input.status().ready
 
 
 def test_status_reports_source_and_live_levels(app, emg):
@@ -197,7 +199,7 @@ def test_status_reports_source_and_live_levels(app, emg):
     assert status.force.source.name == "Fake EMG"
     assert not status.force.source.keyboard
     assert (status.left_force, status.right_force) == (0.4, 0.05)
-    assert status.release_required and not status.neutral
+    assert status.ready                          # a squeezed hand does not block Space
 
 
 def test_view_draws_hardware_sources_and_signal_loss(app, emg):
@@ -214,6 +216,25 @@ def test_view_draws_hardware_sources_and_signal_loss(app, emg):
         pump(app)
         view.draw(app.game.snapshot(), app.input.status(), (), pause_reason=app.pause_reason)
         assert pygame.image.tobytes(screen, "RGB") != connected
+    finally:
+        pygame.font.quit()
+
+
+def test_keyboard_assist_start_button_offers_space_or_the_hardware_grip(app, emg, monkeypatch):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        texts = []
+        original = view_module.GameView._text
+        monkeypatch.setattr(view_module.GameView, "_text",
+                            lambda self, text, *a, **k: (texts.append(text), original(self, text, *a, **k)))
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7, key_hints=True)
+        emg.right = 0.6                              # a squeezed hand no longer turns the button into "relax"
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        assert view.label("Space 或雙手握緊開始", "Space or squeeze both to start") in texts
+        assert view.label("先放鬆雙手", "Relax both hands") not in texts
     finally:
         pygame.font.quit()
 
@@ -236,9 +257,9 @@ UNAVAILABLE_EMG = f"{UNAVAILABLE_PORT}|requirements-hardware"
 
 
 def test_factory_creates_keyboard_and_reports_unavailable_emg_port():
-    assert isinstance(create_force_source("keyboard", rest_threshold=0.1), KeyboardForce)
+    assert isinstance(create_force_source("keyboard"), KeyboardForce)
     with pytest.raises(InputSourceError, match=UNAVAILABLE_EMG):
-        create_force_source(UNAVAILABLE_PORT, rest_threshold=0.1)
+        create_force_source(UNAVAILABLE_PORT)
 
 
 def test_cli_rejects_unavailable_emg_source_before_opening_a_window():

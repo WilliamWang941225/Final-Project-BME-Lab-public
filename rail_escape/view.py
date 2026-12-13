@@ -1323,21 +1323,18 @@ class GameView:
                     self.label(f"腦波狀態決定車速   ·   H 查看說明{calibrate}", f"Your brain state sets the speed   ·   H opens help{calibrate}"),
                 ]
             lines.insert(0, self.label("沿鐵軌逃離追逐者，抵達森林出口。", "Ride the rails to the forest exit before the chaser reaches you."))
-            if keyboard_keys:
-                lines.append(self.label("同時按住 F 與 J 不放也能開始", "Or hold F and J together to start"))
-            else:
-                lines.append(self.label("雙手全力握緊並保持，即可開始", "Or squeeze both hands fully and hold to start"))
-            prompt = self.label("Space  開始", "Space  Start")
+            prompt = self._start_prompt(inputs, resume=False)
         elif phase is GamePhase.PAUSED:
             title = self.label("遊戲暫停", "Paused")
             if keyboard_keys:
-                release = self.label("放開 F 與 J 後按 Space，或同時按住 F 與 J，即可繼續。",
-                                     "Release F and J and press Space, or hold both, to resume.")
+                how = self.label("按 Space，或同時按住 F 與 J，即可繼續。", "Press Space, or hold F and J together, to resume.")
+            elif keys:
+                how = self.label("按 Space，或雙手全力握緊並保持，即可繼續。",
+                                 "Press Space, or squeeze both hands fully and hold, to resume.")
             else:
-                release = self.label("放鬆雙手後按 Space，或雙手全力握緊並保持，即可繼續。",
-                                     "Relax both hands and press Space, or squeeze both fully and hold, to resume.")
+                how = self.label("雙手全力握緊並保持，即可繼續。", "Squeeze both hands fully and hold to resume.")
             lines = [
-                release,
+                how,
                 self.label(f"H 查看操作說明   ·   R 重新開始{calibrate}", f"H for controls   ·   R to restart{calibrate}"),
             ]
             if pause_reason == "focus":
@@ -1346,7 +1343,7 @@ class GameView:
                 lines.insert(0, self.label("畫面更新中斷，遊戲已暫停。", "The game paused after a frame stall."))
             if pause_reason == "signal":
                 lines.insert(0, self.label("訊號中斷，遊戲已暫停。", "The game paused after the signal was lost."))
-            prompt = self.label("Space  繼續", "Space  Resume")
+            prompt = self._start_prompt(inputs, resume=True)
         else:
             title = self.label("逃出森林", "You escaped") if phase is GamePhase.WON else self.label("被追上了", "The chaser caught you")
             stats = snapshot.stats
@@ -1375,12 +1372,24 @@ class GameView:
             self._text(self.label("握緊中…", "Keep squeezing…"), panel.centerx, y_at(391), round(19 * scale),
                        INK if grip >= 0.5 else TEXT, bold=True, center=True)
             return
-        ready = inputs.neutral or help_open or phase in (GamePhase.WON, GamePhase.LOST)
+        ready = inputs.ready or help_open or phase in (GamePhase.WON, GamePhase.LOST)
         if not ready:
             prompt = self._blocked_prompt(inputs)
         pygame.draw.rect(self.screen, TEAL if ready else BLOCKED_BUTTON, button, border_radius=radius)
-        self._text(prompt, panel.centerx, y_at(391), round(19 * scale),
+        size = round(19 * scale)
+        self._text(self._fit(prompt, size, button.width - 16, bold=True), panel.centerx, y_at(391), size,
                    INK if ready else TEXT, bold=True, center=True)
+
+    def _start_prompt(self, inputs: InputStatus, *, resume: bool) -> str:
+        """The start / resume button: the grip only, or Space as well in keyboard-assist mode."""
+        if not self.key_hints:
+            return (self.label("雙手握緊繼續", "Squeeze both hands to resume") if resume
+                    else self.label("雙手握緊開始", "Squeeze both hands to start"))
+        if inputs.force.source.keyboard:
+            return (self.label("Space 或按住 F＋J 繼續", "Space or hold F + J to resume") if resume
+                    else self.label("Space 或按住 F＋J 開始", "Space or hold F + J to start"))
+        return (self.label("Space 或雙手握緊繼續", "Space or squeeze both to resume") if resume
+                else self.label("Space 或雙手握緊開始", "Space or squeeze both to start"))
 
     def _force_help(self, inputs: InputStatus) -> list[str]:
         if inputs.force.source.keyboard and self.key_hints:
@@ -1398,10 +1407,6 @@ class GameView:
     def _blocked_prompt(self, inputs: InputStatus) -> str:
         if not inputs.connected:
             return self.label("等待訊號恢復", "Waiting for signal")
-        if inputs.release_required:
-            if inputs.force.source.keyboard and self.key_hints:
-                return self.label("先放開 F 與 J", "Release F and J")
-            return self.label("先放鬆雙手", "Relax both hands")
         return self.label("切回遊戲視窗", "Return to the game window")
 
     # ---- calibration screen ---------------------------------------------------------

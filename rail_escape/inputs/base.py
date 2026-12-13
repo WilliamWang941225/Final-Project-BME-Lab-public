@@ -48,10 +48,6 @@ class ForceStatus:
     source: SourceStatus
     left: float              # keyboard: configured strength; hardware: live level
     right: float
-    # The player must return to rest before input is accepted again.
-    # Keyboard: a weapon key is still held. Hardware: a level is at or above
-    # the game's ``force_off``.
-    release_required: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,13 +71,9 @@ class InputStatus:
         return self.force.source.connected and self.brain.connected
 
     @property
-    def release_required(self) -> bool:
-        return self.force.release_required
-
-    @property
-    def neutral(self) -> bool:
-        """Safe to start or resume: focused, connected and at rest."""
-        return self.focused and self.connected and not self.release_required
+    def ready(self) -> bool:
+        """Space can start or resume: focused and connected (the hands may be squeezed)."""
+        return self.focused and self.connected
 
 
 class InputSource(Protocol):

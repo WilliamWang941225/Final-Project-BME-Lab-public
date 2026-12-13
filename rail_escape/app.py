@@ -14,7 +14,7 @@ from .inputs import (
 )
 from .calibration import CalibrationFlow, CalibrationScreen
 from .inputs.keyboard import KeyboardBrain, KeyboardCommands, KeyboardForce
-from .model import EventKind, GameConfig, GameEvent, GamePhase
+from .model import EventKind, GameEvent, GamePhase
 from .simulation import GameSimulation
 
 
@@ -27,8 +27,9 @@ class GameApp:
     Brain state and hand strengths come from pluggable sources (keyboard mocks
     by default; EEG / EMG receivers). Commands always use the keyboard. A
     ``calibration`` flow, when given, runs before the game and again on C.
-    The game starts or resumes on Space (hands at rest) or on a two-hand grip
-    held at the top strength level (``GameSimulation.grip_start``).
+    The game starts or resumes on Space, or on a two-hand grip held at the top
+    strength level (``GameSimulation.grip_start``). A hand still squeezed at
+    that moment arms only once it is seen at rest.
     """
 
     def __init__(self, game: GameSimulation, *, force: ForceSource | None = None,
@@ -117,7 +118,7 @@ class GameApp:
             self._suspend("stall")
         elif signal_lost and self._next_step_s is not None:
             # A hardware source stopped delivering data. Never keep running
-            # on its last value; resume needs reconnection and rest.
+            # on its last value; resume needs reconnection.
             self._suspend("signal")
         elif (self._next_step_s is not None or self.game.phase in (GamePhase.WAITING, GamePhase.PAUSED)) and (
             self._clock_s > self._last_sample_s
@@ -146,7 +147,7 @@ class GameApp:
                     # running game. Resolve it before a deliberate pause.
                     emitted.extend(self.game.step(0))
                     self._suspend("manual")
-                elif self.input.neutral:
+                elif self.input.ready:
                     self._send_sample(self._clock_s)
                     if self.game.start() or self.game.resume():
                         self.pause_reason = ""
@@ -306,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
         brain = create_brain_source(args.eeg)
         # Open hardware sources before the window: a bad port fails here with a CLI error.
         # Their calibration then runs in the window before the game starts.
-        force = create_force_source(args.emg, rest_threshold=GameConfig().force_off)
+        force = create_force_source(args.emg)
     except InputSourceError as exc:
         if brain is not None:
             brain.close()

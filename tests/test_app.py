@@ -124,8 +124,16 @@ def test_early_release_cancels_charge(app):
     assert app.game.snapshot().stats.shots == 0
 
 
+def held_j_is_disarmed(app):
+    """J held through a pause or start: the game runs, but J neither charges nor arms until released."""
+    hold(app, 30)
+    state = app.game.snapshot()
+    return (state.phase is GamePhase.RUNNING and state.right.phase is WeaponPhase.IDLE
+            and not state.right.armed and state.stats.shots == 0)
+
+
 @pytest.mark.parametrize("suspend", ["space", "focus", "stall"])
-def test_suspend_requires_release_and_a_new_space_press(app, suspend):
+def test_suspend_cancels_the_charge_and_space_resumes_while_j_is_held(app, suspend):
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
     assert ready_to_strike(app.game.snapshot().right)
@@ -143,24 +151,28 @@ def test_suspend_requires_release_and_a_new_space_press(app, suspend):
     frozen = app.game.snapshot()
     assert frozen.phase is GamePhase.PAUSED
     assert frozen.right.phase is WeaponPhase.IDLE
-    pump(app, press(pygame.K_SPACE), press(pygame.K_SPACE, repeat=True))
-    pump(app, release(pygame.K_j), press(pygame.K_SPACE))
+    hold(app, 10)
     assert app.game.snapshot() == frozen
-    pump(app, release(pygame.K_SPACE), *tap(pygame.K_SPACE))
+    # J is still held: Space resumes at once, and its auto-repeat does not pause again.
+    pump(app, press(pygame.K_SPACE), press(pygame.K_SPACE, repeat=True))
+    assert held_j_is_disarmed(app)
+    pump(app, release(pygame.K_j), release(pygame.K_SPACE))
+    pump(app)
+    assert app.game.snapshot().right.armed
+    pump(app, press(pygame.K_j))
     hold(app, 60)
-    resumed = app.game.snapshot()
-    assert resumed.phase is GamePhase.RUNNING
-    assert resumed.stats.shots == 0
-    assert resumed.right.phase is WeaponPhase.IDLE
+    assert ready_to_strike(app.game.snapshot().right)
 
 
 def test_focus_loss_requires_release_of_weapon_pressed_earlier_in_the_same_poll(app):
     pump(app, *tap(pygame.K_SPACE))
     pump(app, press(pygame.K_j), pygame.event.Event(pygame.WINDOWFOCUSLOST))
-    pump(app, pygame.event.Event(pygame.WINDOWFOCUSGAINED), *tap(pygame.K_SPACE))
     assert app.game.snapshot().phase is GamePhase.PAUSED
-    pump(app, release(pygame.K_j), *tap(pygame.K_SPACE))
-    assert app.game.snapshot().phase is GamePhase.RUNNING
+    pump(app, pygame.event.Event(pygame.WINDOWFOCUSGAINED), *tap(pygame.K_SPACE))
+    assert held_j_is_disarmed(app)
+    pump(app, release(pygame.K_j))
+    pump(app)
+    assert app.game.snapshot().right.armed
 
 
 def test_sdl_release_before_focus_loss_cannot_rearm_weapon(app):
@@ -169,10 +181,9 @@ def test_sdl_release_before_focus_loss_cannot_rearm_weapon(app):
     assert ready_to_strike(app.game.snapshot().right)
     pump(app, release(pygame.K_j), pygame.event.Event(pygame.WINDOWFOCUSLOST))
     pump(app, pygame.event.Event(pygame.WINDOWFOCUSGAINED), *tap(pygame.K_SPACE))
-    assert app.game.snapshot().phase is GamePhase.PAUSED
-    assert app.game.snapshot().stats.shots == 0
-    pump(app, release(pygame.K_j), *tap(pygame.K_SPACE))
-    assert app.game.snapshot().phase is GamePhase.RUNNING
+    assert held_j_is_disarmed(app)
+    pump(app, release(pygame.K_j))
+    pump(app)
     assert app.game.snapshot().right.armed
 
 
@@ -318,10 +329,12 @@ def test_pause_freezes_cooldown_slowdown_and_world_ticks(app):
 def test_restart_rearms_on_neutral_without_rewinding_input_time(app):
     pump(app, *tap(pygame.K_SPACE), press(pygame.K_j))
     hold(app, 60)
-    pump(app, *tap(pygame.K_r), *tap(pygame.K_SPACE))
-    assert app.game.snapshot().phase is GamePhase.WAITING
+    pump(app, *tap(pygame.K_r), *tap(pygame.K_SPACE))   # J still held: the new run starts at once
+    assert app.game.snapshot().phase is GamePhase.RUNNING
     assert app.game.snapshot().elapsed == 0
-    pump(app, release(pygame.K_j), *tap(pygame.K_SPACE), press(pygame.K_j))
+    assert held_j_is_disarmed(app)
+    pump(app, release(pygame.K_j))
+    pump(app, press(pygame.K_j))
     hold(app, 60)
     pump(app, release(pygame.K_j))
     pump(app)
@@ -569,6 +582,37 @@ def test_clean_hud_is_the_default_and_keyboard_assist_adds_key_hints(app, monkey
         assert "Stroop" not in clean and "Stroop" not in assist      # EEG never reports it: the HUD does not offer it
         for setting_key in ("Space", "R ", "C ", "H ", "Esc"):     # setting keys stay in both modes
             assert setting_key in clean and setting_key in assist
+    finally:
+        pygame.font.quit()
+
+
+@pytest.mark.parametrize("hints", (False, True))
+def test_start_button_offers_the_grip_and_space_only_in_keyboard_assist(app, monkeypatch, hints):
+    from rail_escape import view as view_module
+    from rail_escape.view import GameView, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        texts = spy_texts(monkeypatch, view_module)
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7, key_hints=hints)
+        if hints:
+            start = view.label("Space 或按住 F＋J 開始", "Space or hold F + J to start")
+            resume = view.label("Space 或按住 F＋J 繼續", "Space or hold F + J to resume")
+        else:
+            start = view.label("雙手握緊開始", "Squeeze both hands to start")
+            resume = view.label("雙手握緊繼續", "Squeeze both hands to resume")
+        stale = (view.label("Space  開始", "Space  Start"), view.label("Space  繼續", "Space  Resume"),
+                 view.label("先放鬆雙手", "Relax both hands"), view.label("先放開 F 與 J", "Release F and J"))
+
+        pump(app, press(pygame.K_f))                 # a held key no longer blocks the button
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        assert start in texts
+        pump(app, release(pygame.K_f), *tap(pygame.K_SPACE))
+        pump(app, *tap(pygame.K_SPACE))
+        assert app.game.snapshot().phase is GamePhase.PAUSED
+        view.draw(app.game.snapshot(), app.input.status(), ())
+        assert resume in texts
+        assert not set(stale) & set(texts)
     finally:
         pygame.font.quit()
 

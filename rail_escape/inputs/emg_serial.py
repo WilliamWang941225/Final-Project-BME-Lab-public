@@ -30,11 +30,10 @@ class EMGSerialForce(SignalSourceBase):
     the window then calibrates the reader through ``calibration_task``.
     """
 
-    def __init__(self, port: str, *, rest_threshold: float, stale_after: float = STALE_AFTER,
+    def __init__(self, port: str, *, stale_after: float = STALE_AFTER,
                  reader=None, first_data_timeout: float = FIRST_DATA_TIMEOUT):
         """``reader`` replaces the serial reader (tests)."""
         self.port = port
-        self.rest_threshold = rest_threshold
         if reader is None:
             reader = EMGReader(port)
         reader.stale_after = stale_after
@@ -74,7 +73,7 @@ class EMGSerialForce(SignalSourceBase):
         connected = self.reader.connected
         left, right = self._levels() if connected else (0.0, 0.0)
         source = SourceStatus(f"EMG {self.port}", keyboard=False, connected=connected)
-        return ForceStatus(source, left, right, max(left, right) >= self.rest_threshold)
+        return ForceStatus(source, left, right)
 
     def close(self) -> None:
         self.reader.close()
