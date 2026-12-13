@@ -1095,7 +1095,9 @@ class GameView:
             self._lock_icon(x + 108 + self._font(HUD_TEXT, True).size(name)[0], cy - 9, accent)
 
         bar = pygame.Rect(x + 236, cy - 8, rect.right - 20 - (x + 236), 16)
-        if ability.phase is WeaponPhase.CHARGING:
+        if ability.draining > 0:                     # possessed: the lost charge falls to 0
+            self._cycle_bar(bar, ability.draining, mix(accent, PANEL, 0.55), tick=ability.min_charge)
+        elif ability.phase is WeaponPhase.CHARGING:
             self._cycle_bar(bar, ability.charge, accent, tick=ability.min_charge)
         elif ability.active_remaining > 0 and ability.active_total > 0:
             self._cycle_bar(bar, ability.active_remaining / ability.active_total, mix(accent, TEXT, 0.25))
