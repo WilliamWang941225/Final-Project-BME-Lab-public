@@ -552,7 +552,7 @@ class GameSimulation:
                 self._slow_remaining = self.config.slow_duration
                 self._last_possession_s = self._elapsed
                 if self._left.phase is WeaponPhase.CHARGING:
-                    self._left.interrupt(discard_attack=True)
+                    self._left.drain(self.config.possession_drain_time)
                 del self._ghosts[ghost.id]
                 self._stats = replace(self._stats, possessions=self._stats.possessions + 1)
                 events.append(GameEvent(EventKind.POSSESSION, ghost_id=ghost.id, pos=ghost.pos))

@@ -8,8 +8,11 @@ Both hands share press confirmation, arming and cooldown (``_HandMachine``):
 * Holding during a cooldown adds no charge. If the hand is still held
   (``>= force_on``) when the cooldown ends, a new charge starts with the
   next sample instead of waiting for a release.
-* ``interrupt()`` (pause, sample gap, possession) disarms the hand until it is
-  seen at rest again.
+* ``interrupt()`` (pause, sample gap) disarms the hand until it is seen at
+  rest again.
+* Possession ``drain()``s a left-hand charge instead: the charge falls to 0
+  over ``possession_drain_time`` like a short cooldown, and a hand still held
+  then starts a new charge without first being released.
 
 ``StagedWeapon`` is the right hand: hold time picks nothing / cone / circle and
 the mean strength picks the radius. ``LeftHandAbility`` is the left hand: the
@@ -68,7 +71,7 @@ class _HandMachine:
 
     # ---- lifecycle ---------------------------------------------------------
     def interrupt(self, *, discard_attack: bool):
-        """Disarm on pause, a sample gap or possession, preserving any active cooldown."""
+        """Disarm on pause or a sample gap, preserving any active cooldown."""
         self.armed = False
         self._strength = None
         self._confirm_at = None
@@ -248,6 +251,7 @@ class LeftHandAbility(_HandMachine):
         self.selected_kind = UtilityWeapon.BOOST
         self.queued: tuple[UtilityWeapon, float] | None = None
         self.cooldown_total = 0.0
+        self._drain_from = 0.0
         super().__init__(config)
 
     @property
@@ -267,6 +271,27 @@ class LeftHandAbility(_HandMachine):
         self._charge_kind = self.selected_kind
         self._last_charge_at = timestamp
         self._progress = 0.0
+        self._drain_from = 0.0
+
+    def drain(self, duration: float):
+        """Possession: the charge falls to 0 over ``duration`` and nothing accumulates or fires meanwhile.
+
+        The hand stays armed. Like the end of a cooldown, a hand still held at
+        ``force_on`` when the drain ends starts a new charge with its next sample.
+        """
+        self._drain_from = self.charge_progress
+        self._reset_charge()
+        self._confirm_at = None
+        self._resume_pending = False
+        self.phase = WeaponPhase.COOLDOWN
+        self.cooldown_total = self.cooldown_remaining = duration
+
+    @property
+    def draining(self) -> float:
+        """The drained charge still shown, falling linearly to 0."""
+        if self.phase is not WeaponPhase.COOLDOWN or self._drain_from <= 0 or self.cooldown_total <= 0:
+            return 0.0
+        return self._drain_from * self.cooldown_remaining / self.cooldown_total
 
     def _accumulate(self, timestamp: float, strength: float):
         dt = timestamp - self._last_charge_at
@@ -308,7 +333,7 @@ class LeftHandAbility(_HandMachine):
         remaining, total = (active[1], active[2]) if active is not None else (0.0, 0.0)
         return AbilitySnapshot(
             self.phase, kind, locked, self.charge_progress, UTILITY_WEAPONS[kind].min_charge,
-            self.cooldown_remaining, self.cooldown_total, remaining, total, self.armed,
+            self.cooldown_remaining, self.cooldown_total, remaining, total, self.armed, self.draining,
         )
 
 

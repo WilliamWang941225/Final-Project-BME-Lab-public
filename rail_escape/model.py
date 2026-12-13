@@ -416,6 +416,8 @@ class GameConfig:
     weapon: StagedWeaponDefinition = StagedWeaponDefinition()
     # Both hands held at the weapon's top strength level this long start or resume the game.
     grip_start_time: float = field(default=1.0, kw_only=True)
+    # Possession drains a left-hand charge to 0 over this long; a hand still held then charges anew.
+    possession_drain_time: float = field(default=0.2, kw_only=True)
 
     def __post_init__(self):
         positions = (self.monster_initial_s, self.cart_initial_s)
@@ -423,6 +425,7 @@ class GameConfig:
             *positions, self.v_relax, self.v_focus, self.v_stroop, self.cart_accel, self.monster_speed,
             self.catch_distance, self.ghost_speed, self.slow_ghost_speed, self.reaction_time, self.press_confirm,
             self.spawn_track_distance, self.chaser_hit_radius, self.chaser_knockback, self.chaser_stagger_time,
+            self.possession_drain_time,
         )
         positive = (
             self.cart_radius, self.ghost_radius, self.spawn_lateral_max, self.spawn_ahead_min,
@@ -451,6 +454,8 @@ class GameConfig:
             raise ValueError("The right hand needs a staged weapon definition")
         if self.press_confirm > self.weapon.cone_time:
             raise ValueError("Press confirmation must fit within the weapon's cone time")
+        if self.possession_drain_time >= min(definition.cooldown for definition in UTILITY_WEAPONS.values()):
+            raise ValueError("The possession drain must be shorter than every left-hand cooldown")
 
     @property
     def grip_start_strength(self) -> float:
@@ -524,6 +529,7 @@ class AbilitySnapshot:
     active_remaining: float
     active_total: float
     armed: bool
+    draining: float = 0.0       # a possessed charge falling to 0 (shown in place of the cooldown)
 
 
 @dataclass(frozen=True, slots=True)

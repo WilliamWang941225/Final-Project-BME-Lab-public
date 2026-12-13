@@ -81,7 +81,9 @@ def test_track_rejects_self_intersections():
 
 
 @pytest.mark.parametrize("changes", [{"force_on": 0.05}, {"cart_initial_s": -1}, {"monster_speed": -1}, {"spawn_interval": 0}, {"press_confirm": 2},
-                                     {"grip_start_time": 0}])
+                                     {"grip_start_time": 0},
+                                     {"possession_drain_time": -0.1},
+                                     {"possession_drain_time": 0.4}])    # must stay shorter than every cooldown
 def test_invalid_config_raises(changes):
     with pytest.raises(ValueError):
         GameConfig(**changes)
@@ -707,14 +709,55 @@ def test_possession_sweeps_each_track_segment_and_refreshes_slow():
     assert game.snapshot().slow_remaining == 0
 
 
-def test_possession_cancels_a_left_hand_charge():
+def test_possession_drains_a_left_hand_charge_then_recharges_while_held():
     game = running(ghost_speed=0, monster_speed=0)
+    boost = UTILITY_WEAPONS[UtilityWeapon.BOOST]
+    drain = game.config.possession_drain_time
+    hold(game, 0.05, 0.5, left=1)
+    charge = game.snapshot().left.charge
+    game.add_ghost(Ghost(1, GHOST_TAG, (10.5, 0)))
+    assert [event.kind for event in game.step(0.01)] == [EventKind.POSSESSION]
+    left = game.snapshot().left
+    assert (left.phase, left.armed, left.charge) == (WeaponPhase.COOLDOWN, True, 0)
+    assert left.draining == pytest.approx(charge)
+    game.step(drain / 2)
+    assert game.snapshot().left.draining == pytest.approx(charge / 2)
+    sample(game, 0.55, left=1)                       # held through the drain: nothing accumulates
+    assert game.snapshot().left.charge == 0
+    game.step(drain / 2)
+    left = game.snapshot().left
+    assert (left.phase, left.draining) == (WeaponPhase.CHARGING, 0)
+    hold(game, 0.60, 0.90, left=1)                   # the new charge starts once the drain reached 0
+    assert game.snapshot().left.charge == pytest.approx(0.30 / boost.charge_time)
+    sample(game, 0.95)
+    assert [event.kind for event in game.step(0)] == [EventKind.BOOST]
+    assert game.snapshot().boost_remaining == pytest.approx(boost.max_duration * 0.35 / boost.charge_time)
+
+
+def test_releasing_during_a_possession_drain_fires_nothing():
+    game = running(ghost_speed=0, monster_speed=0)
+    drain = game.config.possession_drain_time
     hold(game, 0.05, 0.5, left=1)
     game.add_ghost(Ghost(1, GHOST_TAG, (10.5, 0)))
-    events = game.step(0.01)
-    assert [event.kind for event in events] == [EventKind.POSSESSION]
-    assert game.snapshot().left.phase is WeaponPhase.IDLE
-    assert not game.snapshot().left.armed
+    game.step(0.01)
+    sample(game, 0.55)                               # let go while the charge is falling
+    assert game.step(0) == ()
+    assert game.snapshot().left.draining > 0         # the bar keeps falling
+    game.step(drain)
+    state = game.snapshot()
+    assert (state.left.phase, state.left.armed, state.left.draining) == (WeaponPhase.IDLE, True, 0)
+    assert state.boost_remaining == 0 and state.shield_remaining == 0
+
+
+def test_possession_while_a_left_press_is_still_confirming_does_not_drain():
+    game = running(ghost_speed=0, monster_speed=0, press_confirm=0.06)
+    sample(game, 0.05, left=1)                       # not charging yet
+    game.add_ghost(Ghost(1, GHOST_TAG, (10.5, 0)))
+    assert [event.kind for event in game.step(0.01)] == [EventKind.POSSESSION]
+    left = game.snapshot().left
+    assert (left.phase, left.draining) == (WeaponPhase.IDLE, 0)
+    hold(game, 0.10, 0.50, left=1)
+    assert game.snapshot().left.phase is WeaponPhase.CHARGING
 
 
 def test_spawn_deterministic_single_type_and_leaves_reaction_time():

@@ -48,6 +48,7 @@ Windows 雙擊 **`play.cmd`**。目前已在本資料夾建立獨立的 `.venv` 
 - **左手（F）**：迷霧達 60% 時切到**護盾**，降到 45% 時切回**加速**，中間維持目前技能。切換時保留已累積的蓄力百分比。等待開始時便依有效輸入更新迷霧，開場沿用該值。蓄力不足（卡片上的刻度）放開沒有效果；效果結束後才開始冷卻。
 - **冷卻中持續按住**：冷卻期間不累積；冷卻一結束就從那一刻開始蓄力，不必先放開。
 - 出招使礦車暫時減速；幽靈附身造成暫時減速。被怪物追上失敗，到達終點通關。
+- **附身時的左手蓄力**：蓄力在 0.2 秒內歸零（`possession_drain_time`，短於所有冷卻），歸零期間不累積、放開也不出招；歸零時若仍按著，就從那一刻重新蓄力，不必先放開。右手不受影響。
 - 暫停、切離視窗或嚴重卡頓時取消蓄力，冷卻與世界暫停。按 Space 或雙手握緊即可繼續，不必先放鬆。開始或繼續時仍握著（按著）的手不會蓄力，要先放開一次才重新備妥，舊的用力不會被當成新操作。
 - **握拳開始／繼續**：等待或暫停畫面上，雙手同時握緊並保持，也能開始或繼續（`StartGrip`，在 `rail_escape/weapons.py`）。判斷方式與武器相同，不看單一取樣：雙手都達 `force_on` 時開始計算握持，任一手低於 `force_off`（放開）或取樣中斷就重來；每隻手取最近 `GameConfig.grip_start_time`（1 秒）的平均力量，較弱的那隻手平均達到最高力量等級（`GameConfig.grip_start_strength`，即最高一級的門檻 70%）就開始。EMG 在全力握緊時本來就會上下跳動（校正的用力值取 95 百分位），偶爾低於 70% 不會中斷握持。按鈕會依「握持時間 × 力量」填滿，力量不夠時會停在未滿的位置。暫停或重新開始後，必須先有一隻手放開（低於 `force_off`）才會開始計算，所以一直握著不會自動繼續。用握拳開始時雙手尚未備妥，放鬆一次後武器才會蓄力，開場的握拳不會出招。
 
@@ -158,6 +159,7 @@ py -3.11 -m venv .venv-eeg
 | 幽靈生成最小軌道距離 `r` | `spawn_track_distance` |
 | 幽靈生成間隔 | `spawn_interval` |
 | 附身減速倍率／時間 | `slow_multiplier`、`slow_duration` |
+| 附身時左手蓄力歸零時間 | `possession_drain_time` |
 | 右手武器 T1／T2／T3 | `StagedWeaponDefinition.cone_time`、`circle_time`、`full_time` |
 | 右手武器冷卻／後退減速／扇形角度 | `StagedWeaponDefinition.cooldown`、`recoil`、`cone_angle_deg` |
 | 力量等級與半徑 | `StagedWeaponDefinition.levels`（`StrengthLevel(min_strength, radius)` 的序列） |

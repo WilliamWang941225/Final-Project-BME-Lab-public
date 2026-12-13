@@ -714,6 +714,22 @@ def test_brain_bar_lists_relax_and_focus_tags_stroop_and_possession_at_card_text
         pygame.font.quit()
 
 
+def test_left_card_bar_shows_the_charge_falling_after_a_possession(app, monkeypatch):
+    from rail_escape.view import GameView, LEFT_CARD, WINDOW_SIZE
+
+    pygame.font.init()
+    try:
+        view = GameView(pygame.Surface(WINDOW_SIZE), app.game.track, seed=7)
+        fills = []
+        monkeypatch.setattr(view, "_cycle_bar", lambda rect, fill, color, *, tick=None: fills.append(fill))
+        left = replace(app.game.snapshot().left, phase=WeaponPhase.COOLDOWN, draining=0.3,
+                       cooldown_remaining=0.1, cooldown_total=0.2)
+        view._ability_card(LEFT_CARD, left, keyboard=True)
+        assert fills == [0.3]                                         # not the cooldown's 0.1 / 0.2
+    finally:
+        pygame.font.quit()
+
+
 def test_bottom_hud_stacks_brain_bar_over_boost_beside_the_weapon_card():
     from rail_escape.view import BRAIN_ROW, LEFT_CARD, RIGHT_CARD
 
